@@ -9,8 +9,21 @@ const {
 	clearCodeLookupFailures,
 } = require("../middleware/rateLimiter");
 const Transfer = require("../models/Transfer");
+const UploadSession = require("../models/UploadSession");
 
 describe("Share Code Generation — Standard 6-Digit Numeric", () => {
+	// Codes reserved by /upload/init are checked too; no reservations here.
+	let originalSessionFindOne;
+	beforeAll(() => {
+		originalSessionFindOne = UploadSession.findOne;
+		UploadSession.findOne = jest.fn().mockImplementation(() => ({
+			lean: jest.fn().mockResolvedValue(null),
+		}));
+	});
+	afterAll(() => {
+		UploadSession.findOne = originalSessionFindOne;
+	});
+
 	it("generates 6-digit numeric codes with proper zero-padding", () => {
 		for (let i = 0; i < 50; i++) {
 			const code = generateNumericCode(6);

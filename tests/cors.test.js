@@ -4,13 +4,17 @@ describe("CORS Edge Cases", () => {
 	describe("isPlatformDeployOrigin", () => {
 		it("allows known platform suffixes", () => {
 			expect(isPlatformDeployOrigin("https://swiftshare.vercel.app")).toBe(true);
-			expect(isPlatformDeployOrigin("https://my-app.netlify.app")).toBe(true);
-			expect(isPlatformDeployOrigin("https://preview.railway.app")).toBe(true);
+			expect(isPlatformDeployOrigin("https://swiftsharegg.vercel.app")).toBe(true);
+			expect(isPlatformDeployOrigin("https://swiftshare-git-main-team.vercel.app")).toBe(true);
+			expect(isPlatformDeployOrigin("https://swiftshare-preview.netlify.app")).toBe(true);
 		});
 
 		it("rejects unknown suffixes", () => {
 			expect(isPlatformDeployOrigin("https://evil.app")).toBe(false);
 			expect(isPlatformDeployOrigin("https://vercel.app.evil.com")).toBe(false);
+			expect(isPlatformDeployOrigin("https://my-app.netlify.app")).toBe(false);
+			expect(isPlatformDeployOrigin("https://swiftshare.evil.com")).toBe(false);
+			expect(isPlatformDeployOrigin("https://evil.swiftshare.vercel.app")).toBe(false);
 		});
 	});
 

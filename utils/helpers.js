@@ -1,5 +1,6 @@
 const path = require("path");
 const crypto = require("crypto");
+const net = require("net");
 
 const BLOCKED_EXTENSIONS = new Set([
 	".exe",
@@ -12,6 +13,15 @@ const BLOCKED_EXTENSIONS = new Set([
 	".vbs",
 	".ps1",
 	".jar",
+	".pif",
+	".apk",
+	".dmg",
+	".hta",
+	".lnk",
+	".reg",
+	".vbe",
+	".wsf",
+	".cpl",
 ]);
 
 const DANGEROUS_SIGNATURES = [
@@ -23,15 +33,13 @@ const DANGEROUS_SIGNATURES = [
 ];
 
 function validateOwnershipToken(transfer, req) {
-  const provided = (
-    req.headers['x-ownership-token'] ||
-    req.body?.ownershipToken ||
-    ''
-  ).trim();
+  const rawProvided = req.headers['x-ownership-token'] || req.body?.ownershipToken || '';
+  const provided = (typeof rawProvided === 'string' ? rawProvided : '').trim();
   const stored = String(transfer.ownershipToken || '').trim();
   
-  // If transfer has no ownership token, allow the operation (old transfers)
-  if (!stored) return true;
+  // Every transfer gets a token at creation, and cancel/expiry clear it.
+  // An empty stored token therefore means "no owner", never "anyone".
+  if (!stored) return false;
   
   // If token is required but not provided, deny
   if (!provided) return false;
@@ -80,76 +88,71 @@ function normalizeIp(ip) {
 	return raw;
 }
 
-function getClientIp(req) {
-	try {
-		// Priority 1: Cloudflare CF-Connecting-IP
-		const cfIp = req.headers?.["cf-connecting-ip"];
-		if (typeof cfIp === "string" && cfIp.trim()) {
-			return normalizeIp(cfIp.trim());
-		}
-
-		// Priority 2: X-Real-IP
-		const realIp = req.headers?.["x-real-ip"];
-		if (typeof realIp === "string" && realIp.trim()) {
-			return normalizeIp(realIp.trim());
-		}
-
-		// Priority 3: X-Forwarded-For
-		const forwarded = req.headers?.["x-forwarded-for"];
-		if (typeof forwarded === "string" && forwarded.length > 0) {
-			return normalizeIp(forwarded.split(",")[0].trim());
-		}
-
-		if (Array.isArray(forwarded) && forwarded.length > 0) {
-			return normalizeIp(String(forwarded[0]).trim());
-		}
-
-		// Priority 4: Socket remoteAddress / Express req.ip
-		return normalizeIp(req.socket?.remoteAddress || req.ip || "");
-	} catch (error) {
-		return "127.0.0.1"; // Fallback for any parsing errors
-	}
+function validIpOrEmpty(value) {
+	const ip = normalizeIp(value);
+	return net.isIP(ip) ? ip : "";
 }
 
-function getSubnet(ip) {
+// Production runs behind Cloudflare, which overwrites CF-Connecting-IP with the
+// real client address, so that header is trustworthy there. Every other source
+// is Express's req.ip, which honours the "trust proxy" hop count and so can't be
+// spoofed with X-Forwarded-For / X-Real-IP. Values that aren't valid IPs are ignored.
+function getClientIp(req) {
 	try {
-		const normalized = normalizeIp(ip);
-		if (!normalized) return "";
-		
-		// Handle IPv6 addresses - extract /64 subnet prefix (first 4 segments) for hotspot / carrier Wi-Fi
-		if (normalized.includes(":")) {
-			const parts = normalized.split(":").filter(Boolean);
-			if (parts.length >= 4) {
-				return parts.slice(0, 4).join(":").toLowerCase();
-			} else if (parts.length >= 2) {
-				return parts.join(":").toLowerCase();
-			}
-			return normalized.toLowerCase();
+		if (String(process.env.TRUST_CF_CONNECTING_IP || "true").toLowerCase() !== "false") {
+			const cfIp = validIpOrEmpty(req.headers?.["cf-connecting-ip"]);
+			if (cfIp) return cfIp;
 		}
-		
-		// Handle IPv4 (/24 subnet - first 3 octets)
-		if (normalized.includes(".")) {
-			const octets = normalized.split(".");
-			if (octets.length === 4) {
-				const num0 = Number(octets[0]);
-				const num1 = Number(octets[1]);
-				const num2 = Number(octets[2]);
-				const num3 = Number(octets[3]);
-				if (
-					Number.isFinite(num0) && num0 >= 0 && num0 <= 255 &&
-					Number.isFinite(num1) && num1 >= 0 && num1 <= 255 &&
-					Number.isFinite(num2) && num2 >= 0 && num2 <= 255 &&
-					Number.isFinite(num3) && num3 >= 0 && num3 <= 255
-				) {
-					return `${octets[0]}.${octets[1]}.${octets[2]}`;
-				}
-			}
-		}
-
-		return normalized;
+		return validIpOrEmpty(req.ip) || validIpOrEmpty(req.socket?.remoteAddress) || "";
 	} catch (error) {
 		return "";
 	}
+}
+
+// Network key used for "nearby" discovery.
+// IPv4: the full public address. Devices on one Wi-Fi or hotspot share it through
+// NAT; a /24 would show transfers to strangers on the same ISP block.
+// IPv6: the /64 prefix (one home or hotspot network) with a trailing colon, so
+// prefix matching can't spill into a longer, unrelated segment.
+function getSubnet(ip) {
+	try {
+		const normalized = normalizeIp(ip);
+		const version = net.isIP(normalized);
+		if (version === 4) return normalized;
+		if (version === 6) {
+			const expanded = expandIpv6(normalized);
+			if (!expanded) return "";
+			return `${expanded.slice(0, 4).join(":")}:`;
+		}
+		return "";
+	} catch (error) {
+		return "";
+	}
+}
+
+function expandIpv6(address) {
+	const lower = String(address).toLowerCase();
+	const [head, tail = ""] = lower.split("::");
+	const headParts = head ? head.split(":") : [];
+	const tailParts = tail ? tail.split(":") : [];
+	if (!lower.includes("::") && headParts.length !== 8) return null;
+	const missing = 8 - headParts.length - tailParts.length;
+	if (missing < 0) return null;
+	return [...headParts, ...Array(missing).fill("0"), ...tailParts].map((p) => p.replace(/^0+(?=.)/, ""));
+}
+
+// Mongo regex matching stored sender IPs on the same network key.
+function subnetMatchRegex(subnet) {
+	const value = String(subnet || "");
+	if (!value) return null;
+	const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	return value.endsWith(":") ? `^${escaped}` : `^${escaped}$`;
+}
+
+// Same network key, but compared against a stored IP that may be IPv6 written
+// in compressed form: normalise it first.
+function isSameNetwork(subnet, ip) {
+	return Boolean(subnet) && getSubnet(ip) === subnet;
 }
 
 function getDeviceName(userAgent = "") {
@@ -223,7 +226,7 @@ function formatBytes(bytes) {
 function sanitizeFilename(name = "file") {
 	const baseName = path.basename(String(name));
 	const sanitized = baseName
-		.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
+		.replace(/[<>:"/\\|?*\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, "_")
 		.replace(/\s+/g, " ")
 		.trim();
 
@@ -296,7 +299,7 @@ function isBurnClaimOwner(transfer, req) {
 	}
 
 	if (transfer.claimantToken) {
-		return transfer.claimantToken === providedToken;
+		return safeEqual(transfer.claimantToken, providedToken);
 	}
 
 	// Legacy fallback
@@ -306,6 +309,25 @@ function isBurnClaimOwner(transfer, req) {
 
 function isBurnClaimOpen(transfer) {
 	return Boolean(transfer?.burnAfterDownload && (transfer?.claimantToken || transfer?.burnClaimOwner) && !transfer?.isDeleted);
+}
+
+function safeEqual(a, b) {
+	if (typeof a !== "string" || typeof b !== "string" || !a || a.length !== b.length) return false;
+	try {
+		return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+	} catch {
+		return false;
+	}
+}
+
+// RFC 6266 / 5987 Content-Disposition. Node throws on header values containing
+// non-Latin-1 characters, so filename= carries an ASCII fallback and the real
+// name goes in filename*.
+function contentDisposition(type, filename) {
+	const name = String(filename || "download");
+	const ascii = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "download";
+	const encoded = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+	return `${type}; filename="${ascii}"; filename*=UTF-8''${encoded}`;
 }
 
 function getTransferStatus(transfer) {
@@ -336,6 +358,10 @@ module.exports = {
 	normalizeIp,
 	getClientIp,
 	getSubnet,
+	subnetMatchRegex,
+	isSameNetwork,
+	safeEqual,
+	contentDisposition,
 	getDeviceName,
 	mimeToIcon,
 	formatBytes,

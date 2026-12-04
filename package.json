@@ -28,10 +28,11 @@
   },
   "homepage": "https://github.com/Superduash/SwiftShare-Backend#readme",
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.1045.0",
-    "@aws-sdk/lib-storage": "^3.1045.0",
+    "@aws-sdk/client-s3": "^3.1184.0",
+    "@aws-sdk/lib-storage": "^3.1184.0",
     "@aws-sdk/s3-request-presigner": "^3.1165.0",
     "@sentry/node": "^10.52.0",
+    "@smithy/node-http-handler": "^4.14.2",
     "@upstash/ratelimit": "^2.0.8",
     "@upstash/redis": "^1.38.0",
     "archiver": "^7.0.1",
@@ -47,7 +48,8 @@
     "morgan": "^1.10.1",
     "node-cron": "^4.2.1",
     "qrcode": "^1.5.4",
-    "socket.io": "^4.8.3"
+    "socket.io": "^4.8.3",
+    "zod": "^3.25.76"
   },
   "optionalDependencies": {
     "bufferutil": "^4.0.8",

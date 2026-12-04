@@ -1,7 +1,9 @@
 const { Server } = require("socket.io");
 const mongoose = require("mongoose");
 const Transfer = require("../models/Transfer");
-const { getSubnet, normalizeIp } = require("../utils/helpers");
+const crypto = require("crypto");
+const { getSubnet, normalizeIp, subnetMatchRegex } = require("../utils/helpers");
+const { asToken, asCode } = require("../utils/validate");
 const { logEvent, logError } = require("../utils/logger");
 const { isMongoReady } = require("./db");
 
@@ -12,8 +14,39 @@ let adminSocketCount = 0;
 const isProduction = String(process.env.NODE_ENV || "").toLowerCase() === "production";
 const allowAllOrigins = String(process.env.CORS_ALLOW_ALL_ORIGINS || "").toLowerCase() === "true";
 
+// Only well-formed codes ever reach a room name or a query.
 function normalizeCode(code) {
-	return String(code || "").trim().toUpperCase();
+	return asCode(code);
+}
+
+// A browser tab normally follows one or two transfers. The cap stops a single
+// socket from subscribing to thousands of codes to watch other people's events.
+const MAX_CODE_ROOMS_PER_SOCKET = 12;
+function joinCodeRoom(socket, code) {
+	const room = roomName(code);
+	if (!room) return false;
+	if (socket.rooms.has(room)) return true;
+	const joined = Array.from(socket.rooms).filter((r) => r.startsWith("room:"));
+	if (joined.length >= MAX_CODE_ROOMS_PER_SOCKET) return false;
+	socket.join(room);
+	return true;
+}
+
+// Simple per-socket rate limit for events that hit the database.
+function allowEvent(socket, key, maxPerMinute) {
+	const now = Date.now();
+	const buckets = socket.data.eventBuckets || (socket.data.eventBuckets = {});
+	const bucket = buckets[key];
+	if (!bucket || now > bucket.resetAt) {
+		buckets[key] = { count: 1, resetAt: now + 60000 };
+		return true;
+	}
+	bucket.count += 1;
+	return bucket.count <= maxPerMinute;
+}
+
+function hashToken(token) {
+	return token ? crypto.createHash("sha256").update(String(token)).digest("hex").slice(0, 32) : "";
 }
 
 function roomName(code) {
@@ -77,9 +110,10 @@ function isPlatformDeployOrigin(requestOrigin) {
 	if (!parsed) return false;
 	const host = String(parsed.hostname || "").toLowerCase();
 	if (!host) return false;
-	if (host.includes("swiftshare")) return true;
+	// Only this project's own deploys: a host on a known platform whose first
+	// label starts with "swiftshare" (e.g. swiftsharegg.vercel.app, previews).
 	for (const suffix of ALWAYS_ALLOWED_PLATFORM_SUFFIXES) {
-		if (host === suffix || host.endsWith(`.${suffix}`)) return true;
+		if (host.endsWith(`.${suffix}`) && /^swiftshare[a-z0-9-]*$/.test(host.slice(0, -(suffix.length + 1)))) return true;
 	}
 	return false;
 }
@@ -169,6 +203,21 @@ function emitToRoom(code, event, data = {}) {
 	}
 
 	ioInstance.to(room).emit(event, data);
+}
+
+function emitToSocket(socketId, event, data = {}) {
+	if (!ioInstance || typeof socketId !== "string" || !socketId) return false;
+	ioInstance.to(socketId).emit(event, data);
+	return true;
+}
+
+// Room broadcast that skips one socket (used so a burn claimant doesn't receive
+// its own "transfer-claimed" wall, without broadcasting the claimant's token).
+function emitToRoomExcept(code, exceptSocketId, event, data = {}) {
+	const room = roomName(code);
+	if (!ioInstance || !room) return;
+	const target = exceptSocketId ? ioInstance.to(room).except(exceptSocketId) : ioInstance.to(room);
+	target.emit(event, data);
 }
 
 function bindSocketToRoom(code, socketId) {
@@ -297,32 +346,19 @@ function scheduleTransferCountdown(code, expiresAt) {
 	ensureConsolidatedTimer();
 }
 
+// Same trust model as utils/helpers getClientIp: Cloudflare's CF-Connecting-IP
+// (overwritten by Cloudflare, so not spoofable in production) or the TCP peer.
 function getSocketIp(socket) {
-	let rawIp = "";
+	const net = require("net");
 	try {
-		// Priority 1: Cloudflare CF-Connecting-IP
-		const cfIp = socket?.handshake?.headers?.["cf-connecting-ip"];
-		if (typeof cfIp === "string" && cfIp.trim()) {
-			rawIp = cfIp.trim();
-		} else {
-			// Priority 2: x-real-ip
-			const realIp = socket?.handshake?.headers?.["x-real-ip"];
-			if (typeof realIp === "string" && realIp.trim()) {
-				rawIp = realIp.trim();
-			} else {
-				// Priority 3: x-forwarded-for (most reliable for proxied connections)
-				const forwardedFor = socket?.handshake?.headers?.["x-forwarded-for"];
-				if (typeof forwardedFor === "string" && forwardedFor.trim()) {
-					rawIp = forwardedFor.split(",")[0].trim();
-				} else {
-					// Priority 4: socket address
-					rawIp = String(socket?.handshake?.address || "").trim();
-				}
-			}
+		if (String(process.env.TRUST_CF_CONNECTING_IP || "true").toLowerCase() !== "false") {
+			const cfIp = normalizeIp(socket?.handshake?.headers?.["cf-connecting-ip"]);
+			if (net.isIP(cfIp)) return cfIp;
 		}
-		return typeof normalizeIp === "function" ? normalizeIp(rawIp) : rawIp;
+		const peer = normalizeIp(socket?.handshake?.address);
+		return net.isIP(peer) ? peer : "";
 	} catch (_) {
-		return rawIp || "127.0.0.1";
+		return "";
 	}
 }
 
@@ -354,12 +390,10 @@ async function emitNearbyDevices(socket) {
 			nearbyVisible: { $ne: false },
 		};
 
-		const escapedSubnet = subnet.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-		const subnetRegex = subnet.includes(":") ? `^${escapedSubnet}` : `^${escapedSubnet}\\.`;
-		const subnetOr = [
-			{ senderIp: { $regex: subnetRegex } },
-			{ senderIp: clientIp },
-		];
+		const subnetOr = [{ networkKey: subnet }];
+		const legacyRegex = subnetMatchRegex(subnet);
+		if (legacyRegex) subnetOr.push({ networkKey: { $in: ["", null] }, senderIp: { $regex: legacyRegex } });
+		if (clientIp) subnetOr.push({ senderIp: clientIp });
 		if (socketIdArray.length > 0) {
 			subnetOr.push({ senderSocketId: { $in: socketIdArray } });
 		}
@@ -394,11 +428,14 @@ async function emitNearbyDevices(socket) {
 					deviceName: transfer.senderDeviceName || "Unknown Device",
 					expiresAt: transfer.expiresAt,
 					createdAt: transfer.createdAt,
-					socketId: String(transfer.senderSocketId || ""),
+					// Socket ids are never sent to other clients.
+					socketId: "",
 					nearbyVisible: transfer.nearbyVisible !== false,
+					_own: String(transfer.senderSocketId || "") === socket.id,
 				};
 			})
-			.filter((device) => !device.socketId || device.socketId !== socket.id);
+			.filter((device) => !device._own)
+			.map(({ _own, ...device }) => device);
 
 		socket.emit("nearby-devices", { devices });
 	} catch (error) {
@@ -633,11 +670,10 @@ function initSocket(server) {
 				return;
 			}
 
-			const room = roomName(normalizedCode);
-			// Idempotent join: socket.io's join() is already idempotent, but we ack
-			// so the client knows the room is bound (helps the React reconnect flow
-			// avoid issuing duplicate joins).
-			socket.join(room);
+			if (!joinCodeRoom(socket, normalizedCode)) {
+				safeAck(ack, { ok: false, error: "too_many_rooms" });
+				return;
+			}
 			safeAck(ack, { ok: true, code: normalizedCode });
 		});
 
@@ -658,8 +694,10 @@ function initSocket(server) {
 				safeAck(ack, { ok: false, error: "invalid_code" });
 				return;
 			}
-
-			socket.join(roomName(normalizedCode));
+			if (!allowEvent(socket, "rejoin", 30) || !joinCodeRoom(socket, normalizedCode)) {
+				safeAck(ack, { ok: false, error: "rate_limited" });
+				return;
+			}
 
 			// Fast path: if the countdown is already in memory (typical hot transfer),
 			// skip the Mongo round trip. Saves ~30-100ms on every reconnect across
@@ -676,7 +714,7 @@ function initSocket(server) {
 			// for transfers whose timer was never scheduled.
 			try {
 				const transfer = await Transfer.findOne(
-					{ code: normalizedCode },
+					{ code: normalizedCode, isDeleted: false },
 					{ expiresAt: 1, isDeleted: 1 },
 				).lean();
 				if (!transfer || transfer.isDeleted || !transfer.expiresAt) {
@@ -697,24 +735,24 @@ function initSocket(server) {
 			}
 		});
 
-		socket.on("register-sender", async ({ code, ownershipToken } = {}, ack) => {
+		socket.on("register-sender", async ({ code, ownershipToken: rawOwnershipToken } = {}, ack) => {
 			const normalizedCode = normalizeCode(code);
-			if (!normalizedCode || !ownershipToken) {
+			const ownershipToken = asToken(rawOwnershipToken);
+			if (!normalizedCode || !ownershipToken || !allowEvent(socket, "register", 30)) {
 				safeAck(ack, { ok: false, error: "invalid_code_or_token" });
 				return;
 			}
 
-			socket.join(roomName(normalizedCode));
-
 			try {
 				const updateResult = await Transfer.updateOne(
-					{ code: normalizedCode, ownershipToken: ownershipToken },
+					{ code: normalizedCode, isDeleted: false, ownershipToken },
 					{ $set: { senderSocketId: socket.id } },
 				);
 				if (updateResult.matchedCount === 0) {
 					safeAck(ack, { ok: false, error: "unauthorized" });
 					return;
 				}
+				joinCodeRoom(socket, normalizedCode);
 				safeAck(ack, { ok: true, code: normalizedCode, socketId: socket.id });
 			} catch (error) {
 				logError("Failed to register sender socket", error, `CODE: ${normalizedCode}`);
@@ -722,14 +760,18 @@ function initSocket(server) {
 			}
 		});
 
-		socket.on("register-claimant", async ({ code, claimantToken } = {}, ack) => {
+		socket.on("register-claimant", async ({ code, claimantToken: rawClaimantToken } = {}, ack) => {
 			const normalizedCode = normalizeCode(code);
-			if (!normalizedCode || !claimantToken) {
+			const claimantToken = asToken(rawClaimantToken);
+			if (!normalizedCode || !claimantToken || !allowEvent(socket, "register", 30)) {
 				safeAck(ack, { ok: false, error: "invalid_code_or_token" });
 				return;
 			}
 
-			socket.join(roomName(normalizedCode));
+			if (!joinCodeRoom(socket, normalizedCode)) {
+				safeAck(ack, { ok: false, error: "too_many_rooms" });
+				return;
+			}
 
 			try {
 				// We update it if it exists and matches, but we don't block if it hasn't been claimed yet.
@@ -737,6 +779,7 @@ function initSocket(server) {
 				const result = await Transfer.updateOne(
 					{
 						code: normalizedCode,
+						isDeleted: false,
 						$or: [
 							{ claimantToken: claimantToken },
 							{ claimantToken: "" },
@@ -750,7 +793,7 @@ function initSocket(server) {
 				// If it wasn't matched, it means either the transfer doesn't exist 
 				// or it's claimed by a different token.
 				if (result.matchedCount === 0) {
-					const exists = await Transfer.exists({ code: normalizedCode });
+					const exists = await Transfer.exists({ code: normalizedCode, isDeleted: false });
 					if (exists) {
 						// It exists but is claimed by someone else
 						safeAck(ack, { ok: false, error: "already_claimed" });
@@ -761,13 +804,13 @@ function initSocket(server) {
 				socket.data.claimantCode = normalizedCode;
 				socket.data.claimantToken = claimantToken;
 
-				logEvent("Claimant registered socket", `CODE: ${normalizedCode}`, `SOCKET: ${socket.id}`, `TOKEN: ${claimantToken}`);
+				logEvent("Claimant registered socket", `CODE: ${normalizedCode}`, `SOCKET: ${socket.id}`);
 
 				// Cancel any existing grace period destruction timer
 				if (gracePeriodTimers.has(normalizedCode)) {
 					clearTimeout(gracePeriodTimers.get(normalizedCode));
 					gracePeriodTimers.delete(normalizedCode);
-					logEvent("Claimant socket reconnected, cancelled grace period", `CODE: ${normalizedCode}`, `TOKEN: ${claimantToken}`);
+					logEvent("Claimant socket reconnected, cancelled grace period", `CODE: ${normalizedCode}`);
 				}
 
 				safeAck(ack, { ok: true, code: normalizedCode, socketId: socket.id });
@@ -780,7 +823,7 @@ function initSocket(server) {
 		socket.on("nearby-ping", async ({ code, force } = {}) => {
 			const normalizedCode = normalizeCode(code);
 			if (normalizedCode) {
-				socket.join(roomName(normalizedCode));
+				joinCodeRoom(socket, normalizedCode);
 			}
 
 			// Always respond with pong first
@@ -793,7 +836,8 @@ function initSocket(server) {
 			// Short debounce so manual refreshes always respond promptly
 			const now = Date.now();
 			const lastQuery = socket.data.lastNearbyQuery || 0;
-			if (!force && now - lastQuery < 1500) {
+			// "force" (manual refresh) shortens the debounce but never removes it.
+			if (now - lastQuery < (force ? 1000 : 1500)) {
 				return;
 			}
 			socket.data.lastNearbyQuery = now;
@@ -819,7 +863,7 @@ function initSocket(server) {
 			if (!targetSockets || targetSockets.length === 0) return;
 			const targetSocket = targetSockets[0];
 
-			if (targetSocket.data.subnet !== socket.data.subnet) {
+			if (!socket.data.subnet || targetSocket.data.subnet !== socket.data.subnet) {
 				logEvent("Blocked cross-subnet transfer push", `FROM_IP: ${socket.data.ip}`, `TO_IP: ${targetSocket.data.ip}`);
 				return;
 			}
@@ -847,21 +891,34 @@ function initSocket(server) {
 					const timer = setTimeout(async () => {
 						gracePeriodTimers.delete(cCode);
 
-						// Check if the transfer is still active (the query already ensures claimantToken matches)
-						const transfer = await Transfer.findOne({ code: cCode, claimantToken: cToken }).lean();
-						if (transfer && !transfer.isDeleted) {
-							// Trigger burn
+						// Only a burn transfer that this claimant actually claimed gets burned.
+						const transfer = await Transfer.findOne({
+							code: cCode,
+							isDeleted: false,
+							burnAfterDownload: true,
+							claimantToken: cToken,
+						}).lean();
+						if (transfer) {
 							await Transfer.updateOne(
-								{ _id: transfer._id },
-								{ $set: { isDeleted: true, burnFinalizedAt: new Date() } }
+								{ _id: transfer._id, isDeleted: false },
+								{
+									$set: { isDeleted: true, burnFinalizedAt: new Date() },
+									$unset: { passwordHash: "", "files.$[].inlineContent": "", ownershipToken: "", qrDataUri: "" },
+								},
 							);
+							try {
+								const { deleteFilesFromR2 } = require("../services/fileManager");
+								await deleteFilesFromR2(transfer.files || []);
+							} catch (deleteError) {
+								logError("Grace-period burn: R2 delete failed", deleteError, `CODE: ${cCode}`);
+							}
 							emitToRoom(cCode, "transfer-deleted", { reason: "burn" });
 							logEvent("Burn transfer finalized after grace period", `CODE: ${cCode}`);
 						}
 					}, 15000); // 15 seconds grace period
 
 					gracePeriodTimers.set(cCode, timer);
-					logEvent("Claimant socket disconnected, started grace period", `CODE: ${cCode}`, `TOKEN: ${cToken}`);
+					logEvent("Claimant socket disconnected, started grace period", `CODE: ${cCode}`);
 				}
 
 				logEvent("Socket disconnected", `SOCKET: ${socket.id}`, `REASON: ${reason}`);
@@ -906,7 +963,7 @@ async function broadcastNewTransferToSubnet(transferCode, senderIp, transferData
 				category: transferData.category || "Other",
 				deviceName: transferData.senderDeviceName || "Unknown Device",
 				expiresAt: transferData.expiresAt,
-				socketId: String(transferData.senderSocketId || ""),
+				socketId: "",
 				nearbyVisible: true,
 			};
 		} else {
@@ -935,15 +992,19 @@ async function broadcastNewTransferToSubnet(transferCode, senderIp, transferData
 				category: transfer.ai?.category || "Other",
 				deviceName: transfer.senderDeviceName || "Unknown Device",
 				expiresAt: transfer.expiresAt,
-				socketId: String(transfer.senderSocketId || ""),
+				socketId: "",
 				nearbyVisible: true,
 			};
+			deviceInfo._senderSocketId = String(transfer.senderSocketId || "");
 		}
 
 		if (!deviceInfo) return;
 
+		const senderSocketId = deviceInfo._senderSocketId || String(transferData?.senderSocketId || "");
+		delete deviceInfo._senderSocketId;
 		const subnetRoom = `subnet:${subnet}`;
-		ioInstance.to(subnetRoom).emit("nearby-device-added", { device: deviceInfo });
+		const target = senderSocketId ? ioInstance.to(subnetRoom).except(senderSocketId) : ioInstance.to(subnetRoom);
+		target.emit("nearby-device-added", { device: deviceInfo });
 
 		logEvent("Broadcast new transfer", `CODE: ${transferCode}`, `SUBNET: ${subnet}`, `ROOM: ${subnetRoom}`);
 	} catch (error) {
@@ -973,6 +1034,9 @@ function emitToAdminNamespace(event, data) {
 module.exports = {
 	initSocket,
 	emitToRoom,
+	emitToSocket,
+	emitToRoomExcept,
+	hashToken,
 	scheduleTransferCountdown,
 	clearTransferCountdown,
 	bindSocketToRoom,

@@ -22,6 +22,10 @@ const adminSettingsSchema = new mongoose.Schema(
 			type: String,
 			default: '',
 		},
+		lastTotpStep: {
+			type: Number,
+			default: 0,
+		},
 		twoFactorConfirmedAt: {
 			type: Date,
 			default: null,

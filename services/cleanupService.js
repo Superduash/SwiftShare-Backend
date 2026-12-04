@@ -1,6 +1,7 @@
 const cron = require("node-cron");
 
 const Transfer = require("../models/Transfer");
+const UploadSession = require("../models/UploadSession");
 const { deleteFilesFromR2 } = require("./fileManager");
 const { clearTransferCountdown, emitToRoom } = require("../config/socket");
 const { logEvent, logError, logWarn } = require("../utils/logger");
@@ -138,6 +139,32 @@ async function finalizeStaleBurn(transfer) {
 	emitToRoom(transfer.code, "transfer-deleted", { code: transfer.code, status: "DELETED", reason: "burn" });
 }
 
+// Uploads that were started (/upload/init) but never completed leave objects
+// in R2. Upload URLs expire after 15 minutes, so a session still pending after
+// an hour is abandoned: delete its objects, then the session.
+const ABANDONED_UPLOAD_MS = 60 * 60 * 1000;
+
+async function cleanupAbandonedUploads(batchSize) {
+	const cutoff = new Date(Date.now() - ABANDONED_UPLOAD_MS);
+	const sessions = await UploadSession.find(
+		{ status: "pending", createdAt: { $lt: cutoff } },
+		{ code: 1, files: 1 },
+	).limit(batchSize).lean();
+
+	let removed = 0;
+	for (const session of sessions) {
+		try {
+			const files = (session.files || []).map((file) => ({ storedKey: file.key }));
+			await deleteFilesFromR2(files);
+			await UploadSession.deleteOne({ _id: session._id, status: "pending" });
+			removed += 1;
+		} catch (error) {
+			logError("Failed to clean abandoned upload", error, `CODE: ${session.code}`);
+		}
+	}
+	return removed;
+}
+
 async function runCleanup() {
 	// Re-entrancy guard: if a previous run is still going (e.g. R2 outage made it slow),
 	// skip rather than pile up overlapping passes.
@@ -182,6 +209,11 @@ async function runCleanup() {
 			.lean();
 
 		await runWithConcurrency(staleClaimedTransfers, finalizeStaleBurn, parallelism);
+
+		const abandonedUploads = await cleanupAbandonedUploads(batchSize);
+		if (abandonedUploads > 0) {
+			logEvent(`Cleanup removed ${abandonedUploads} abandoned upload sessions`);
+		}
 
 		logEvent(
 			`Cleanup job removed ${expiredTransfers.length} expired transfers and finalized ${staleClaimedTransfers.length} stale burn sessions`,

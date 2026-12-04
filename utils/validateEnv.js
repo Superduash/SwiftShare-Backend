@@ -32,6 +32,16 @@ function validateEnvOrExit() {
 		process.exit(1);
 	}
 
+	// Placeholder secrets: warn loudly but keep running so a deploy never
+	// crash-loops over a value that worked before.
+	const placeholderPattern = /^(changeme|change-me|secret|password|your[_-].*|xxx+|test|placeholder|example)$/i;
+	for (const key of ["TOKEN_SECRET", "ADMIN_JWT_SECRET", "ANALYTICS_HASH_SALT"]) {
+		const value = String(process.env[key] || "").trim();
+		if (value && (placeholderPattern.test(value) || value.length < 32)) {
+			logEvent("Weak secret configured", `${key} looks like a placeholder or is shorter than 32 characters`);
+		}
+	}
+
 	const missingOptional = OPTIONAL_ENV_VARS.filter((key) => !process.env[key]);
 	if (missingOptional.length > 0) {
 		logEvent("Optional env vars missing (graceful mode)", missingOptional.join(", "));

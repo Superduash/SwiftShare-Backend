@@ -60,7 +60,6 @@ const transferSchema = new mongoose.Schema(
 		code: {
 			type: String,
 			required: true,
-			index: true,
 		},
 		files: {
 			type: [transferFileSchema],
@@ -102,6 +101,11 @@ const transferSchema = new mongoose.Schema(
 			type: Number,
 			default: 0,
 			min: 0,
+		},
+		// Temporary lockout after too many wrong passwords (replaces the old permanent lock).
+		passwordLockedUntil: {
+			type: Date,
+			default: null,
 		},
 		nearbyVisible: {
 			type: Boolean,
@@ -182,6 +186,11 @@ const transferSchema = new mongoose.Schema(
 			default: null,
 		},
 		senderIp: {
+			type: String,
+			default: "",
+		},
+		// Network key for nearby discovery (see utils/helpers getSubnet).
+		networkKey: {
 			type: String,
 			default: "",
 		},
@@ -276,6 +285,7 @@ transferSchema.index(
 
 // Optimizes stale socket cleanup (finds transfers with specific senderSocketId)
 transferSchema.index({ senderSocketId: 1 }, { sparse: true });
+transferSchema.index({ isDeleted: 1, expiresAt: 1, networkKey: 1, createdAt: -1 }, { name: "nearby_network_key" });
 
 // Optimizes stats distinct query with recency window. Also serves bare-senderIp lookups.
 transferSchema.index({ senderIp: 1, createdAt: -1 });

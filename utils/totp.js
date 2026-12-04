@@ -80,6 +80,23 @@ function generateHOTP(secretBuffer, counter) {
 /**
  * Verify a 6-digit TOTP token with a ±1 window (covering current, -30s, +30s clock drift)
  */
+// Returns the time-step counter the code matched, or -1. Callers store the last
+// accepted step so a code can't be replayed inside its 90-second window.
+function matchTOTPStep(token, secret, window = 1, timeStep = 30) {
+	const cleanToken = String(token || '').trim();
+	if (!/^\d{6}$/.test(cleanToken)) return -1;
+	const secretBuffer = base32Decode(secret);
+	if (!secretBuffer || secretBuffer.length === 0) return -1;
+	const currentCounter = Math.floor(Math.floor(Date.now() / 1000) / timeStep);
+	for (let i = -window; i <= window; i++) {
+		const expectedCode = generateHOTP(secretBuffer, currentCounter + i);
+		if (crypto.timingSafeEqual(Buffer.from(cleanToken), Buffer.from(expectedCode))) {
+			return currentCounter + i;
+		}
+	}
+	return -1;
+}
+
 function verifyTOTP(token, secret, window = 1, timeStep = 30) {
 	const cleanToken = String(token || '').trim();
 	if (!/^\d{6}$/.test(cleanToken)) return false;
@@ -137,6 +154,7 @@ function generateBackupCodes(count = 8) {
 }
 
 module.exports = {
+	matchTOTPStep,
 	base32Encode,
 	base32Decode,
 	generateHOTP,

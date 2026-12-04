@@ -1,7 +1,7 @@
 const express = require("express");
 
 const Transfer = require("../models/Transfer");
-const { getClientIp, getSubnet } = require("../utils/helpers");
+const { getClientIp, getSubnet, subnetMatchRegex } = require("../utils/helpers");
 const { sanitizeString } = require("../middleware/inputValidator");
 const { logEvent } = require("../utils/logger");
 const { rateLimitMetadata } = require("../middleware/rateLimiter");
@@ -47,11 +47,8 @@ router.get("/debug", rateLimitMetadata, async (req, res, next) => {
 		// Calculate subnet for each transfer
 		const transfersWithSubnets = allTransfers.map((t) => ({
 			code: t.code,
-			senderIp: t.senderIp,
-			subnet: getSubnet(t.senderIp || ""),
 			deviceName: t.senderDeviceName,
-			socketId: t.senderSocketId,
-			matchesYourSubnet: subnet && getSubnet(t.senderIp || "") === subnet,
+			matchesYourSubnet: Boolean(subnet) && getSubnet(t.senderIp || "") === subnet,
 		}));
 
 		return res.status(200).json({
@@ -101,12 +98,9 @@ router.get("/", rateLimitMetadata, async (req, res, next) => {
 			nearbyVisible: { $ne: false },
 		};
 
-		const escapedSubnet = subnet.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-		const subnetRegex = subnet.includes(":") ? `^${escapedSubnet}` : `^${escapedSubnet}\\.`;
-		const subnetOr = [
-			{ senderIp: { $regex: subnetRegex } },
-			{ senderIp: clientIp },
-		];
+		const subnetOr = [{ networkKey: subnet }, { senderIp: clientIp }];
+		const legacyRegex = subnetMatchRegex(subnet);
+		if (legacyRegex) subnetOr.push({ networkKey: { $in: ["", null] }, senderIp: { $regex: legacyRegex } });
 		if (socketIdArray.length > 0) {
 			subnetOr.push({ senderSocketId: { $in: socketIdArray } });
 		}
@@ -140,15 +134,13 @@ router.get("/", rateLimitMetadata, async (req, res, next) => {
 					deviceName: transfer.senderDeviceName || "Unknown Device",
 					expiresAt: transfer.expiresAt,
 					createdAt: transfer.createdAt,
-					socketId: String(transfer.senderSocketId || ""),
+					socketId: "",
 					nearbyVisible: transfer.nearbyVisible !== false,
+					_own: Boolean(requesterSocketId) && String(transfer.senderSocketId || "") === requesterSocketId,
 				};
 			})
-			.filter((device) => {
-				if (!requesterSocketId) return true;
-				if (!device.socketId) return true;
-				return device.socketId !== requesterSocketId;
-			})
+			.filter((device) => !device._own)
+			.map(({ _own, ...device }) => device)
 			.slice(0, 20);
 
 		return res.status(200).json({ devices });

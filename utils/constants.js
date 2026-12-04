@@ -28,6 +28,8 @@ const ERROR_CODES = {
 	RATE_LIMIT_EXCEEDED: "RATE_LIMIT_EXCEEDED",
 	ROUTE_NOT_FOUND: "ROUTE_NOT_FOUND",
 	SERVER_ERROR: "SERVER_ERROR",
+	UNAUTHORIZED: "UNAUTHORIZED",
+	FILE_NOT_FOUND: "FILE_NOT_FOUND",
 	// Backward compatibility aliases for already-written route logic.
 	BLOCKED_FILE_TYPE: "INVALID_FILE_TYPE",
 	CODE_NOT_FOUND: "TRANSFER_NOT_FOUND",
@@ -49,7 +51,9 @@ const ERROR_MESSAGES = {
 	[ERROR_CODES.INVALID_REQUEST]: "Invalid request",
 	[ERROR_CODES.RATE_LIMIT_EXCEEDED]: "Rate limit exceeded",
 	[ERROR_CODES.ROUTE_NOT_FOUND]: "Route not found",
-	[ERROR_CODES.SERVER_ERROR]: "Internal server error",
+	[ERROR_CODES.SERVER_ERROR]: "Something went wrong on our side. Try again.",
+	[ERROR_CODES.UNAUTHORIZED]: "You don't have permission to change this transfer",
+	[ERROR_CODES.FILE_NOT_FOUND]: "File not found",
 };
 
 // Standard 6-digit numeric codes. Also retains backward-compatibility for

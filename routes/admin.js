@@ -12,6 +12,7 @@ const Transfer = require('../models/Transfer');
 const {
 	generateSecret,
 	verifyTOTP,
+	matchTOTPStep,
 	getOtpAuthUrl,
 	generateQrCodeDataUri,
 	generateBackupCodes,
@@ -24,6 +25,7 @@ const {
 } = require('../utils/adminAuth');
 const {
 	rateLimitAdminLogin,
+	rateLimitReport,
 	recordAdminLoginFailure,
 	clearAdminLoginFailures,
 } = require('../middleware/rateLimiter');
@@ -67,6 +69,31 @@ function timingSafeStringEqual(a, b) {
 /**
  * POST /api/admin/login
  */
+// Accepts a TOTP code once: the matched time step must be newer than the last
+// one used, and the update is conditional so two parallel logins can't share it.
+async function consumeTotp(code, secret) {
+	const step = matchTOTPStep(code, secret);
+	if (step < 0) return false;
+	const result = await AdminSettings.updateOne(
+		{ key: 'global', $or: [{ lastTotpStep: { $lt: step } }, { lastTotpStep: { $exists: false } }, { lastTotpStep: null }] },
+		{ $set: { lastTotpStep: step } },
+	);
+	return result.modifiedCount === 1;
+}
+
+async function isAdminPasswordValid(password) {
+	if (typeof password !== 'string' || !password) return false;
+	const configuredHash = process.env.ADMIN_PASSWORD_HASH || DUMMY_BCRYPT_HASH;
+	return bcrypt.compare(password, configuredHash);
+}
+
+// CSV cells: quote everything and neutralise spreadsheet formulas.
+function csvCell(value) {
+	let text = value === null || value === undefined ? '' : String(value);
+	if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+	return `"${text.replace(/"/g, '""')}"`;
+}
+
 router.post('/login', rateLimitAdminLogin, async (req, res) => {
 	if (!isAdminEnabled()) {
 		return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Route not found' } });
@@ -135,7 +162,7 @@ router.post('/login', rateLimitAdminLogin, async (req, res) => {
 			});
 		}
 
-		let isTotpValid = verifyTOTP(cleanTotp, adminSettings.twoFactorSecret);
+		let isTotpValid = await consumeTotp(cleanTotp, adminSettings.twoFactorSecret);
 		let usedBackupCodeIndex = -1;
 
 		// Check backup recovery codes if TOTP fails
@@ -256,6 +283,11 @@ router.get('/2fa/status', requireAdmin, async (req, res) => {
  */
 router.post('/2fa/setup', requireAdmin, async (req, res) => {
 	try {
+		// A stolen session alone must not be able to enrol (or swap) the
+		// authenticator, so setup asks for the admin password again.
+		if (!(await isAdminPasswordValid((req.body || {}).password))) {
+			return res.status(401).json({ error: 'Enter the current admin password to set up 2FA.' });
+		}
 		const secret = generateSecret(20);
 		const label = req.admin.username || 'Admin';
 		const otpAuthUrl = getOtpAuthUrl(secret, label, 'SwiftShare');
@@ -303,7 +335,8 @@ router.post('/2fa/verify', requireAdmin, async (req, res) => {
 			return res.status(400).json({ error: 'No 2FA setup in progress. Please start setup again.' });
 		}
 
-		const isValid = verifyTOTP(cleanToken, settings.pendingTwoFactorSecret);
+		const verifiedStep = matchTOTPStep(cleanToken, settings.pendingTwoFactorSecret);
+		const isValid = verifiedStep >= 0;
 		if (!isValid) {
 			return res.status(400).json({ error: 'Invalid 6-digit verification code. Please check your authenticator app.' });
 		}
@@ -316,6 +349,7 @@ router.post('/2fa/verify', requireAdmin, async (req, res) => {
 			settings.pendingBackupCodes = [];
 		}
 		settings.twoFactorConfirmedAt = new Date();
+		settings.lastTotpStep = verifiedStep;
 		await settings.save();
 
 		await AdminAudit.create({
@@ -343,12 +377,11 @@ router.post('/2fa/verify', requireAdmin, async (req, res) => {
 router.post('/2fa/disable', requireAdmin, async (req, res) => {
 	try {
 		const { password, token } = req.body || {};
-		const configuredHash = process.env.ADMIN_PASSWORD_HASH || DUMMY_BCRYPT_HASH;
-		const isPassValid = password ? await bcrypt.compare(password, configuredHash) : false;
+		const isPassValid = await isAdminPasswordValid(password);
 
 		const settings = await AdminSettings.findOne({ key: 'global' });
 		const isTokenValid = (token && settings?.twoFactorSecret)
-			? verifyTOTP(String(token).trim(), settings.twoFactorSecret)
+			? await consumeTotp(String(token).trim(), settings.twoFactorSecret)
 			: false;
 
 		if (!isPassValid && !isTokenValid) {
@@ -361,6 +394,7 @@ router.post('/2fa/disable', requireAdmin, async (req, res) => {
 			settings.pendingTwoFactorSecret = '';
 			settings.backupCodes = [];
 			settings.twoFactorConfirmedAt = null;
+			settings.lastTotpStep = 0;
 			await settings.save();
 		}
 
@@ -744,8 +778,8 @@ router.get('/export', requireAdmin, async (req, res) => {
 					t.passwordProtected ? 'true' : 'false',
 					t.createdAt ? t.createdAt.toISOString() : '',
 					t.expiresAt ? t.expiresAt.toISOString() : '',
-					`"${(t.senderDeviceName || 'Unknown').replace(/"/g, '""')}"`,
-				].join(',');
+					t.senderDeviceName || 'Unknown',
+				].map(csvCell).join(',');
 
 				res.write(`${row}\n`);
 			}
@@ -771,7 +805,7 @@ router.get('/export', requireAdmin, async (req, res) => {
 					pv.refHost || '',
 					pv.utm?.source || '',
 					pv.isBot ? 'true' : 'false',
-				].join(',');
+				].map(csvCell).join(',');
 				res.write(`${row}\n`);
 			}
 			res.end();
@@ -791,7 +825,7 @@ router.get('/export', requireAdmin, async (req, res) => {
 
 // ── Report Abuse ──────────────────────────────────────────────
 
-router.post('/report-abuse', async (req, res) => {
+router.post('/report-abuse', rateLimitReport, async (req, res) => {
 	// Public endpoint — no auth required so users can report harmful content
 	res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
 

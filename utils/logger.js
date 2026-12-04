@@ -72,6 +72,7 @@ function redactSensitiveData(data) {
 		"api_key", "apikey", "hash", "jwt", "salt", "bearer"
 	];
 
+	const redacted = {};
 	for (const key in data) {
 		const lowerKey = key.toLowerCase();
 		

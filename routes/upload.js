@@ -8,10 +8,13 @@ const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
 const { PutObjectCommand, HeadObjectCommand } = require("@aws-sdk/client-s3");
 
 const Transfer = require("../models/Transfer");
+const UploadSession = require("../models/UploadSession");
+const { schemas, validateBody } = require("../utils/schemas");
 const { r2Client, r2Bucket, isR2Configured } = require("../config/r2");
 const { uploadBufferToR2 } = require("../services/fileManager");
 const {
 	emitToRoom,
+	emitToSocket,
 	scheduleTransferCountdown,
 	bindSocketToRoom,
 	broadcastNewTransferToSubnet,
@@ -25,6 +28,7 @@ const {
 } = require("../middleware/inputValidator");
 const {
 	getClientIp,
+	getSubnet,
 	getDeviceName,
 	mimeToIcon,
 	sanitizeFilename,
@@ -72,10 +76,10 @@ function parseExpiryMinutes(value) {
 	return Math.min(Math.floor(parsed), getMaxSessionExpiryMinutes());
 }
 
-function parseBooleanFlag(value) {
+function parseBooleanFlag(value, defaultValue = false) {
 	if (typeof value === "boolean") return value;
-	if (typeof value === "string") return value.toLowerCase() === "true";
-	return false;
+	if (typeof value === "string" && value !== "") return value.toLowerCase() === "true";
+	return defaultValue;
 }
 
 const parseBurnAfterDownload = parseBooleanFlag;
@@ -435,8 +439,7 @@ async function finalizeTransfer({
 
 	// Hash password if needed — QR is rendered client-side by react-qr-code, no server generation needed
 	const [passwordHash] = await Promise.all([
-		shouldProtectWithPassword ? bcrypt.hash(password, 8) : Promise.resolve(null)
-		//                                              ^^^ 8 rounds — runs after upload is complete, not on the critical path
+		shouldProtectWithPassword ? bcrypt.hash(password, 10) : Promise.resolve(null),
 	]);
 	const qr = null; // Not generated server-side — frontend uses react-qr-code with shareLink directly
 
@@ -460,9 +463,11 @@ async function finalizeTransfer({
 		ownershipToken,
 	};
 
-	// Notify clients immediately — files are in R2, code is generated, response is ready.
-	// DB write happens async in the background; failure is logged but doesn't block the user.
-	emitToRoom(code, "upload-complete", responsePayload);
+	// The payload carries the ownership token, so it goes only to the uploading
+	// socket, never to the code's room (anyone can join a room by code).
+	if (typeof req._senderSocketId === "string" && req._senderSocketId) {
+		emitToSocket(req._senderSocketId, "upload-complete", responsePayload);
+	}
 	scheduleTransferCountdown(code, expiresAt);
 	if (effectiveNearbyVisible) {
 		broadcastNewTransferToSubnet(code, senderIp, responsePayload);
@@ -491,6 +496,7 @@ async function finalizeTransfer({
 		expiresAt,
 		isDeleted: false,
 		senderIp,
+		networkKey: getSubnet(senderIp),
 		senderDeviceName: senderDevice,
 		senderSocketId: typeof req._senderSocketId === "string" ? req._senderSocketId : "",
 		ownershipToken,
@@ -511,9 +517,24 @@ async function finalizeTransfer({
 const jsonBodyParser = express.json({ limit: "1mb" });
 
 // ── Direct R2 Upload: POST /api/upload/init ─────────────────
-// Generates presigned PUT URLs so browser uploads file bytes directly to R2.
-// File bytes never touch Render's edge, completely bypassing edge WAF inspection.
-router.post("/init", jsonBodyParser, rateLimitUpload, async (req, res) => {
+// Issues presigned PUT URLs so file bytes go straight from the browser to R2.
+// The keys, names and sizes handed out are recorded in an UploadSession; /complete
+// accepts nothing else.
+async function createUploadSession(files) {
+	for (let attempt = 0; attempt < 5; attempt += 1) {
+		const code = await generateUniqueCode();
+		const sessionFiles = files.map((f) => ({ ...f, key: `transfers/${code}/${crypto.randomUUID()}` }));
+		try {
+			await UploadSession.create({ code, files: sessionFiles });
+			return { code, files: sessionFiles };
+		} catch (error) {
+			if (error?.code !== 11000) throw error; // duplicate code: retry
+		}
+	}
+	throw new Error("Unable to reserve an upload code");
+}
+
+router.post("/init", jsonBodyParser, rateLimitUpload, validateBody(schemas.uploadInit), async (req, res) => {
 	if (!isR2Configured) {
 		logError("R2 NOT CONFIGURED", null);
 		return res.status(503).json(buildErrorResponse(ERROR_CODES.SERVER_ERROR, "Storage is not configured"));
@@ -522,7 +543,6 @@ router.post("/init", jsonBodyParser, rateLimitUpload, async (req, res) => {
 	const maxFileCount = getMaxFileCount();
 	const maxTotalBytes = getMaxFileSizeBytes();
 
-	// Accept either { files: [...] } or single { filename, size, contentType }
 	const incomingFiles = Array.isArray(req.body?.files)
 		? req.body.files
 		: (req.body?.filename ? [{
@@ -539,53 +559,58 @@ router.post("/init", jsonBodyParser, rateLimitUpload, async (req, res) => {
 		return res.status(400).json(buildErrorResponse(ERROR_CODES.TOO_MANY_FILES, `Maximum ${maxFileCount} files allowed`));
 	}
 
+	const files = [];
 	let totalSize = 0;
 	for (const f of incomingFiles) {
-		const s = Number(f.size || 0);
-		if (!Number.isFinite(s) || s <= 0) {
-			return res.status(400).json(buildErrorResponse(ERROR_CODES.INVALID_REQUEST, `Invalid size for file: ${f.filename || 'unknown'}`));
+		const size = Number(f?.size);
+		const filename = sanitizeFilename(typeof f?.filename === "string" ? f.filename.slice(0, 255) : "file");
+		if (!Number.isSafeInteger(size) || size <= 0) {
+			return res.status(400).json(buildErrorResponse(ERROR_CODES.INVALID_REQUEST, `Invalid size for file: ${filename}`));
 		}
-		totalSize += s;
+		if (isBlockedExtension(filename)) {
+			return res.status(400).json(buildErrorResponse(ERROR_CODES.INVALID_FILE_TYPE, `${filename} is a blocked file type`));
+		}
+		const contentType = typeof f?.contentType === "string" && /^[\w.+-]+\/[\w.+-]+$/.test(f.contentType.trim())
+			? f.contentType.trim().slice(0, 100)
+			: "application/octet-stream";
+		totalSize += size;
+		files.push({ filename, size, contentType });
 	}
 
 	if (totalSize > maxTotalBytes) {
 		return res.status(400).json(buildErrorResponse(ERROR_CODES.FILE_TOO_LARGE, `Total upload size exceeds ${formatSizeMB(maxTotalBytes)} limit`));
 	}
 
-	const code = await generateUniqueCode();
-	const presignedFiles = [];
+	let session;
+	try {
+		session = await createUploadSession(files);
+	} catch (error) {
+		logError("Upload init failed", error);
+		return res.status(503).json(buildErrorResponse(ERROR_CODES.SERVER_ERROR, "Could not start the upload. Try again."));
+	}
 
-	for (const f of incomingFiles) {
-		const originalName = sanitizeFilename(f.filename || "file");
-		const rawMime = typeof f.contentType === "string" && f.contentType.trim() ? f.contentType.trim() : "application/octet-stream";
-		// Random object key — never use original filename in R2 key
-		const randomId = crypto.randomUUID();
-		const key = `transfers/${code}/${randomId}`;
-
+	// ContentLength is part of the signature: R2 rejects a body of any other size.
+	const presignedFiles = await Promise.all(session.files.map(async (f) => {
 		const command = new PutObjectCommand({
 			Bucket: r2Bucket,
-			Key: key,
-			ContentType: rawMime,
+			Key: f.key,
+			ContentType: f.contentType,
+			ContentLength: f.size,
 		});
-
-		// 15-minute expiry for presigned PUT URL
 		const uploadUrl = await getSignedUrl(r2Client, command, { expiresIn: 900 });
-
-		presignedFiles.push({
+		return {
 			uploadUrl,
-			key,
-			filename: originalName,
-			contentType: rawMime,
-			size: Number(f.size || 0),
-			headers: {
-				"Content-Type": rawMime,
-			},
-		});
-	}
+			key: f.key,
+			filename: f.filename,
+			contentType: f.contentType,
+			size: f.size,
+			headers: { "Content-Type": f.contentType },
+		};
+	}));
 
 	return res.status(200).json({
 		success: true,
-		code,
+		code: session.code,
 		files: presignedFiles,
 		uploadUrl: presignedFiles[0].uploadUrl,
 		key: presignedFiles[0].key,
@@ -594,106 +619,122 @@ router.post("/init", jsonBodyParser, rateLimitUpload, async (req, res) => {
 });
 
 // ── Direct R2 Upload: POST /api/upload/complete ─────────────
-// Verifies objects in R2 via HeadObject and finalizes transfer session
-router.post("/complete", jsonBodyParser, rateLimitUpload, async (req, res) => {
+// Checks every recorded object exists in R2 with the declared size, then creates
+// the transfer. Repeated calls (client retries) get the first call's response.
+router.post("/complete", jsonBodyParser, rateLimitUpload, validateBody(schemas.uploadComplete), async (req, res) => {
 	if (!isR2Configured) {
 		logError("R2 NOT CONFIGURED", null);
 		return res.status(503).json(buildErrorResponse(ERROR_CODES.SERVER_ERROR, "Storage is not configured"));
 	}
 
-	const {
-		code,
-		burnAfterDownload: rawBurn,
-		passwordProtected: rawPasswordProtected,
-		password: rawPassword,
-		expiryMinutes: rawExpiry,
-		nearbyVisible: rawNearby,
-		socketId,
-		senderSocketId: rawSenderSocketId,
-	} = req.body || {};
+	const body = req.body || {};
+	const requestedKeys = (Array.isArray(body.files) ? body.files : [body])
+		.map((f) => (typeof f?.key === "string" ? f.key : ""))
+		.filter(Boolean);
+	const codeFromBody = typeof body.code === "string" && /^[0-9]{6}$/.test(body.code) ? body.code : "";
+	const codeFromKey = /^transfers\/([0-9]{6})\//.exec(requestedKeys[0] || "")?.[1] || "";
+	const code = codeFromBody || codeFromKey;
 
-	// Accept either { files: [...] } or single { key, filename, size, contentType }
-	const incomingFiles = Array.isArray(req.body?.files)
-		? req.body.files
-		: (req.body?.key ? [{
-			key: req.body.key,
-			filename: req.body.filename,
-			size: req.body.size,
-			contentType: req.body.contentType,
-		}] : []);
-
-	if (!incomingFiles.length) {
+	if (!code || requestedKeys.length === 0) {
 		return res.status(400).json(buildErrorResponse(ERROR_CODES.INVALID_REQUEST, "No files specified"));
 	}
 
-	const transferCode = (typeof code === "string" && /^[0-9]{6}$/.test(code))
-		? code
-		: (incomingFiles[0].key.split("/")[1] || (await generateUniqueCode()));
+	const session = await UploadSession.findOne({ code }).lean();
+	if (!session) {
+		return res.status(400).json(buildErrorResponse(ERROR_CODES.INVALID_REQUEST, "Upload session not found or expired. Start the upload again."));
+	}
+	if (session.status === "completed" && session.response) {
+		return res.status(200).json(session.response);
+	}
 
-	const effectiveSocketId = (typeof rawSenderSocketId === "string" && rawSenderSocketId)
-		? rawSenderSocketId
-		: (typeof socketId === "string" ? socketId : "");
-	if (effectiveSocketId) bindSocketToRoom(transferCode, effectiveSocketId);
-	req._senderSocketId = effectiveSocketId;
+	const sessionKeys = new Set(session.files.map((f) => f.key));
+	if (requestedKeys.length !== session.files.length || requestedKeys.some((key) => !sessionKeys.has(key))) {
+		return res.status(400).json(buildErrorResponse(ERROR_CODES.INVALID_REQUEST, "Files don't match this upload"));
+	}
 
-	// Verify all objects in R2 via HeadObjectCommand
+	const claimed = await UploadSession.findOneAndUpdate(
+		{ _id: session._id, status: "pending" },
+		{ $set: { status: "completing" } },
+		{ returnDocument: "after" },
+	).lean();
+	if (!claimed) {
+		return res.status(409).json(buildErrorResponse(ERROR_CODES.INVALID_REQUEST, "Upload is already being finalized"));
+	}
+
+	const releaseSession = () => UploadSession.updateOne({ _id: session._id, status: "completing" }, { $set: { status: "pending" } }).catch(() => {});
+
 	const verifiedFiles = [];
 	let totalBytes = 0;
-
-	for (const f of incomingFiles) {
-		if (!f.key || typeof f.key !== "string") {
-			return res.status(400).json(buildErrorResponse(ERROR_CODES.INVALID_REQUEST, "Missing object key"));
-		}
-
+	for (const f of session.files) {
 		let head;
 		try {
-			head = await r2Client.send(new HeadObjectCommand({
-				Bucket: r2Bucket,
-				Key: f.key,
-			}));
+			head = await r2Client.send(new HeadObjectCommand({ Bucket: r2Bucket, Key: f.key }));
 		} catch (headErr) {
+			await releaseSession();
 			logError("R2 HeadObject failed on complete", headErr, `KEY: ${f.key}`);
-			return res.status(400).json(buildErrorResponse(ERROR_CODES.INVALID_REQUEST, `File not found in storage: ${f.filename || f.key}`));
+			return res.status(400).json(buildErrorResponse(ERROR_CODES.INVALID_REQUEST, `File not found in storage: ${f.filename}`));
 		}
 
-		const actualSize = Number(head.ContentLength || f.size || 0);
+		const actualSize = Number(head.ContentLength);
+		if (actualSize !== f.size) {
+			await releaseSession();
+			return res.status(400).json(buildErrorResponse(ERROR_CODES.INVALID_REQUEST, `Upload of ${f.filename} is incomplete`));
+		}
 		totalBytes += actualSize;
 		verifiedFiles.push({
-			originalName: sanitizeFilename(f.filename || "file"),
+			originalName: f.filename,
 			storedKey: f.key,
-			mimeType: f.contentType || head.ContentType || "application/octet-stream",
+			mimeType: f.contentType,
 			size: actualSize,
 		});
 	}
 
-	const burnAfterDownload = parseBurnAfterDownload(rawBurn);
-	const passwordProtected = parseBooleanFlag(rawPasswordProtected);
-	const password = parsePassword(rawPassword);
-	const expiryMinutes = parseExpiryMinutes(rawExpiry);
-	const nearbyVisible = parseBooleanFlag(rawNearby, true);
+	if (totalBytes > getMaxFileSizeBytes()) {
+		await releaseSession();
+		return res.status(400).json(buildErrorResponse(ERROR_CODES.FILE_TOO_LARGE));
+	}
+
+	const effectiveSocketId = (typeof body.senderSocketId === "string" && body.senderSocketId)
+		? body.senderSocketId
+		: (typeof body.socketId === "string" ? body.socketId : "");
+	if (effectiveSocketId) bindSocketToRoom(code, effectiveSocketId);
+	req._senderSocketId = effectiveSocketId;
+
+	const burnAfterDownload = parseBurnAfterDownload(body.burnAfterDownload);
+	const passwordProtected = parseBooleanFlag(body.passwordProtected);
+	const password = parsePassword(body.password);
+	const expiryMinutes = parseExpiryMinutes(body.expiryMinutes);
+	const nearbyVisible = parseBooleanFlag(body.nearbyVisible, true);
 
 	if (passwordProtected && password && !isValidPassword(password)) {
+		await releaseSession();
 		return res.status(400).json(buildErrorResponse(ERROR_CODES.INVALID_REQUEST, "Invalid password format"));
 	}
 
 	if (expiryMinutes !== null && !isValidExpiryMinutes(expiryMinutes)) {
+		await releaseSession();
 		return res.status(400).json(buildErrorResponse(ERROR_CODES.INVALID_REQUEST, "Invalid expiry time"));
 	}
 
-	const response = await finalizeTransfer({
-		req,
-		code: transferCode,
-		files: verifiedFiles,
-		totalSize: totalBytes,
-		uploadStartedAt: Date.now(),
-		burnAfterDownload,
-		password,
-		passwordProtected,
-		expiryMinutes,
-		nearbyVisible,
-	});
-
-	return res.status(200).json(response);
+	try {
+		const response = await finalizeTransfer({
+			req,
+			code,
+			files: verifiedFiles,
+			totalSize: totalBytes,
+			uploadStartedAt: new Date(session.createdAt).getTime() || Date.now(),
+			burnAfterDownload,
+			password,
+			passwordProtected,
+			expiryMinutes,
+			nearbyVisible,
+		});
+		await UploadSession.updateOne({ _id: session._id }, { $set: { status: "completed", response } });
+		return res.status(200).json(response);
+	} catch (error) {
+		await releaseSession();
+		throw error;
+	}
 });
 
 // ── Streaming POST /api/upload ───────────────────────────────

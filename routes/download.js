@@ -5,9 +5,11 @@ const crypto = require("crypto");
 
 const Transfer = require("../models/Transfer");
 const { getObjectFromR2, getObjectHeadFromR2, deleteFilesFromR2 } = require("../services/fileManager");
-const { emitToRoom } = require("../config/socket");
+const { emitToRoom, emitToRoomExcept, hashToken } = require("../config/socket");
 const { streamZipFromR2 } = require("../services/zipService");
-const { rateLimitDownload, rateLimitCodeLookup, recordCodeLookupFailure } = require("../middleware/rateLimiter");
+const { rateLimitDownload, rateLimitPreview, rateLimitCodeLookup, recordCodeLookupFailure } = require("../middleware/rateLimiter");
+const { isValidDownloadTicket } = require("../utils/signedToken");
+const { asToken } = require("../utils/validate");
 const { validateCode } = require("../middleware/validateCode");
 const {
 	sanitizeFilename,
@@ -18,6 +20,7 @@ const {
 	formatBytes,
 	isTransferExpired,
 	validateOwnershipToken,
+	contentDisposition,
 } = require("../utils/helpers");
 const { sanitizeString } = require("../middleware/inputValidator");
 const { ERROR_CODES, buildErrorResponse } = require("../utils/constants");
@@ -26,6 +29,7 @@ const { recordDownload } = require("../utils/performance");
 
 const router = express.Router();
 
+// Exported so routes/file.js and routes/transfer.js share one password policy.
 async function findTransferByCode(code) {
 	let transfer = await Transfer.findOne({ code, isDeleted: false }).lean();
 	if (!transfer) {
@@ -90,6 +94,65 @@ function getProvidedPassword(req) {
 	return "";
 }
 
+const MAX_PASSWORD_ATTEMPTS = 5;
+const PASSWORD_LOCK_MS = 15 * 60 * 1000;
+
+function getProvidedTicket(req) {
+	const header = req.get("x-download-ticket");
+	if (typeof header === "string" && header) return header;
+	return typeof req.query?.ticket === "string" ? req.query.ticket : "";
+}
+
+function lockedResponse(lockedUntil) {
+	const minutes = Math.max(1, Math.ceil((new Date(lockedUntil).getTime() - Date.now()) / 60000));
+	return {
+		status: 429,
+		body: buildErrorResponse(ERROR_CODES.INVALID_PASSWORD, `Too many wrong passwords. Try again in ${minutes} minute${minutes === 1 ? "" : "s"}.`),
+	};
+}
+
+// Checks a password against the transfer. Only wrong guesses are counted (media
+// players send the correct password on many parallel range requests). After
+// MAX_PASSWORD_ATTEMPTS wrong guesses the transfer is locked for 15 minutes.
+// Per-IP rate limits on these routes bound how many guesses a burst can make.
+async function verifyTransferPassword(transfer, providedPassword) {
+	const now = new Date();
+	const current = await Transfer.findOne(
+		{ _id: transfer._id },
+		{ passwordHash: 1, passwordAttempts: 1, passwordLockedUntil: 1 },
+	).lean();
+	if (!current) {
+		return { ok: false, error: { status: 404, body: buildErrorResponse(ERROR_CODES.TRANSFER_NOT_FOUND) } };
+	}
+	if (current.passwordLockedUntil && new Date(current.passwordLockedUntil) > now) {
+		return { ok: false, error: lockedResponse(current.passwordLockedUntil) };
+	}
+
+	const valid = Boolean(current.passwordHash && providedPassword && await bcrypt.compare(providedPassword, current.passwordHash));
+	if (valid) {
+		if (Number(current.passwordAttempts || 0) > 0 || current.passwordLockedUntil) {
+			await Transfer.updateOne({ _id: transfer._id }, { $set: { passwordAttempts: 0, passwordLockedUntil: null } });
+		}
+		return { ok: true };
+	}
+
+	const updated = await Transfer.findOneAndUpdate(
+		{ _id: transfer._id },
+		{ $inc: { passwordAttempts: 1 } },
+		{ returnDocument: "after", projection: { passwordAttempts: 1 } },
+	).lean();
+	if (Number(updated?.passwordAttempts || 0) >= MAX_PASSWORD_ATTEMPTS) {
+		const lockedUntil = new Date(now.getTime() + PASSWORD_LOCK_MS);
+		await Transfer.updateOne({ _id: transfer._id }, { $set: { passwordLockedUntil: lockedUntil, passwordAttempts: 0 } });
+		return { ok: false, error: lockedResponse(lockedUntil) };
+	}
+	const left = MAX_PASSWORD_ATTEMPTS - Number(updated?.passwordAttempts || 0);
+	return {
+		ok: false,
+		error: { status: 401, body: buildErrorResponse(ERROR_CODES.INVALID_PASSWORD, `Wrong password. ${left} attempt${left === 1 ? "" : "s"} left.`) },
+	};
+}
+
 async function getPasswordErrorResponse(req, transfer) {
 	if (!transfer.passwordProtected) {
 		return null;
@@ -103,11 +166,8 @@ async function getPasswordErrorResponse(req, transfer) {
 		return null;
 	}
 
-	if (Number(transfer.passwordAttempts || 0) >= 5) {
-		return {
-			status: 429,
-			body: buildErrorResponse(ERROR_CODES.INVALID_PASSWORD, "Too many incorrect password attempts"),
-		};
+	if (isValidDownloadTicket(getProvidedTicket(req), transfer)) {
+		return null;
 	}
 
 	const providedPassword = getProvidedPassword(req);
@@ -118,23 +178,8 @@ async function getPasswordErrorResponse(req, transfer) {
 		};
 	}
 
-	const isValidPassword = Boolean(
-		transfer.passwordHash && await bcrypt.compare(providedPassword, transfer.passwordHash),
-	);
-
-	if (!isValidPassword) {
-		await Transfer.updateOne({ _id: transfer._id }, { $inc: { passwordAttempts: 1 } });
-		return {
-			status: 401,
-			body: buildErrorResponse(ERROR_CODES.INVALID_PASSWORD),
-		};
-	}
-
-	if (Number(transfer.passwordAttempts || 0) > 0) {
-		await Transfer.updateOne({ _id: transfer._id }, { $set: { passwordAttempts: 0 } });
-	}
-
-	return null;
+	const result = await verifyTransferPassword(transfer, providedPassword);
+	return result.ok ? null : result.error;
 }
 
 async function toReadable(body) {
@@ -304,15 +349,30 @@ function getPreviewFrameAncestors(req) {
 	return `"'self' ${uniqueAncestors.join(" ")}"`.replace(/^"|"$/g, "");
 }
 
-function applyPreviewEmbedHeaders(req, res) {
+// Types a browser could execute or render as a document. They're previewed as
+// plain text inside a sandbox, so an uploaded .html/.svg can never run script on
+// this origin.
+const ACTIVE_CONTENT_PATTERN = /^(text\/|application\/(json|xml|javascript|ecmascript|xhtml\+xml)|image\/svg\+xml)/;
+const INLINE_SAFE_PATTERN = /^(image\/(png|jpe?g|gif|webp|avif|bmp|x-icon|heic|heif|tiff)|audio\/|video\/|application\/pdf)/;
+
+function classifyPreview(contentType) {
+	const normalized = String(contentType || "").toLowerCase().split(";")[0].trim();
+	if (ACTIVE_CONTENT_PATTERN.test(normalized)) return { kind: "text", contentType: "text/plain; charset=utf-8" };
+	if (INLINE_SAFE_PATTERN.test(normalized)) return { kind: "inline", contentType: normalized };
+	return { kind: "attachment", contentType: "application/octet-stream" };
+}
+
+function applyPreviewEmbedHeaders(req, res, kind) {
 	res.removeHeader("X-Frame-Options");
-	res.setHeader("X-Frame-Options", "ALLOWALL");
-	res.setHeader("Content-Security-Policy", `frame-ancestors ${getPreviewFrameAncestors(req)};`);
+	const ancestors = `frame-ancestors ${getPreviewFrameAncestors(req)}`;
+	// PDF viewers and media players break under a sandbox CSP; those types
+	// can't run script, so they only get frame-ancestors.
+	res.setHeader("Content-Security-Policy", kind === "inline" ? `${ancestors};` : `sandbox; default-src 'none'; ${ancestors};`);
+	res.setHeader("X-Content-Type-Options", "nosniff");
 	res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
-	// Allow cross-origin preview requests.
 	res.setHeader("Access-Control-Allow-Origin", "*");
 	res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-	res.setHeader("Access-Control-Allow-Headers", "Range, x-transfer-password");
+	res.setHeader("Access-Control-Allow-Headers", "Range, x-transfer-password, x-download-ticket, x-claimant-token");
 	res.setHeader("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges");
 }
 
@@ -400,8 +460,13 @@ async function streamSingleFile(res, file, code) {
 	let lastSpeedCalcBytes = 0;
 
 	res.setHeader("x-no-compression", "true"); // Prevent CPU overhead on heavy binaries
-	res.setHeader("Content-Type", file.mimeType || "application/octet-stream");
-	res.setHeader("Content-Disposition", `attachment; filename="${downloadName}"`);
+	try {
+		res.setHeader("Content-Type", file.mimeType || "application/octet-stream");
+		res.setHeader("Content-Disposition", contentDisposition("attachment", downloadName));
+	} catch (headerError) {
+		stream.destroy();
+		throw headerError;
+	}
 
 	if (objectResponse.ContentLength != null) {
 		res.setHeader("Content-Length", objectResponse.ContentLength);
@@ -516,8 +581,13 @@ async function streamZip(res, code, files) {
 
 async function claimBurnDownload(transfer, req) {
 	const requesterFingerprint = getRequestFingerprint(req);
-	const providedToken = req.get("x-claimant-token") || req.query?.claimantToken || "";
+	const providedToken = asToken(req.get("x-claimant-token") || req.query?.claimantToken || "");
 	const now = new Date();
+
+	if (!providedToken) {
+		logEvent("Burn claim denied: no claimant token", `CODE: ${transfer.code}`);
+		return { transfer: null, claimedNow: false };
+	}
 
 	if ((transfer.claimantToken && transfer.claimantToken === providedToken) || 
 		(!transfer.claimantToken && transfer.burnClaimOwner === requesterFingerprint)) {
@@ -531,12 +601,12 @@ async function claimBurnDownload(transfer, req) {
 			{ returnDocument: 'after' },
 		).lean();
 
-		logEvent("Burn download requested by existing claim owner", `CODE: ${transfer.code}`, `TOKEN: ${providedToken || "empty"}`);
+		logEvent("Burn download requested by existing claim owner", `CODE: ${transfer.code}`);
 		return { transfer: ownedTransfer, claimedNow: false };
 	}
 
 	if (transfer.claimantToken || transfer.burnClaimOwner) {
-		logEvent("Burn claim request denied — already claimed by another owner", `CODE: ${transfer.code}`, `PROVIDED_TOKEN: ${providedToken || "empty"}`);
+		logEvent("Burn claim request denied: already claimed by another owner", `CODE: ${transfer.code}`);
 		return { transfer: null, claimedNow: false };
 	}
 
@@ -627,12 +697,16 @@ async function finalizeDownload(transfer, {
 										timestamp: new Date(),
 									},
 								],
+								$slice: -200,
 							}
 							: {
-								event: "downloaded",
-								device: receiverDevice,
-								ip: receiverIp,
-								timestamp: new Date(),
+								$each: [{
+									event: "downloaded",
+									device: receiverDevice,
+									ip: receiverIp,
+									timestamp: new Date(),
+								}],
+								$slice: -200,
 							},
 					},
 				},
@@ -649,10 +723,13 @@ async function finalizeDownload(transfer, {
 					...sessionUpdate,
 					$push: {
 						activity: {
-							event: "downloaded",
-							device: receiverDevice,
-							ip: receiverIp,
-							timestamp: new Date(),
+							$each: [{
+								event: "downloaded",
+								device: receiverDevice,
+								ip: receiverIp,
+								timestamp: new Date(),
+							}],
+							$slice: -200,
 						},
 					},
 				},
@@ -661,7 +738,7 @@ async function finalizeDownload(transfer, {
 
 		log("FINALIZE_DOWNLOAD_UPDATE_RESULT", `CODE: ${transfer.code}`, `MATCHED: ${updateResult.matchedCount}`, `MODIFIED: ${updateResult.modifiedCount}`);
 
-		const updatedTransfer = await Transfer.findOne({ code: transfer.code })
+		const updatedTransfer = await Transfer.findOne({ _id: transfer._id })
 			.select("downloadCount viewCount")
 			.lean();
 
@@ -679,6 +756,17 @@ async function finalizeDownload(transfer, {
 		logError("DOWNLOAD_INCREMENT_FAILED", error, `CODE: ${transfer.code}`);
 		throw error;
 	}
+}
+
+// Everyone else watching the code sees the "already claimed" wall. The claimant's
+// own socket is skipped, and the token is only sent hashed (new clients compare
+// hashes; the raw token never leaves the server).
+function announceBurnClaim(code, transfer) {
+	emitToRoomExcept(code, transfer.claimantSocketId, "transfer-claimed", {
+		code,
+		status: "CLAIMED",
+		claimantTokenHash: hashToken(transfer.claimantToken),
+	});
 }
 
 function buildTransferReceipt({
@@ -738,8 +826,8 @@ router.get("/:code", rateLimitCodeLookup, rateLimitDownload, validateCode, async
 			claimedNow = Boolean(burnClaim.claimedNow);
 			isBurnFlow = true;
 			if (claimedNow) {
-				logEvent("Burn session claimed", `CODE: ${code}`, `CLAIMANT_TOKEN: ${transfer.claimantToken}`, `FINGERPRINT: ${transfer.burnClaimOwner}`);
-				emitToRoom(code, "transfer-claimed", { code, status: "CLAIMED", claimantToken: transfer.claimantToken });
+				logEvent("Burn session claimed", `CODE: ${code}`);
+				announceBurnClaim(code, transfer);
 			}
 		}
 
@@ -839,8 +927,8 @@ router.get("/:code/single/:index", rateLimitCodeLookup, rateLimitDownload, valid
 			isBurnFlow = true;
 
 			if (claimedNow) {
-				logEvent("Burn session claimed", `CODE: ${code}`, `CLAIMANT_TOKEN: ${transfer.claimantToken}`, `FINGERPRINT: ${transfer.burnClaimOwner}`);
-				emitToRoom(code, "transfer-claimed", { code, status: "CLAIMED", claimantToken: transfer.claimantToken });
+				logEvent("Burn session claimed", `CODE: ${code}`);
+				announceBurnClaim(code, transfer);
 			}
 		}
 
@@ -902,14 +990,27 @@ router.get("/:code/single/:index", rateLimitCodeLookup, rateLimitDownload, valid
 router.options("/:code/preview/:index", (req, res) => {
 	res.setHeader("Access-Control-Allow-Origin", "*");
 	res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-	res.setHeader("Access-Control-Allow-Headers", "Range, x-transfer-password, Content-Type");
+	res.setHeader("Access-Control-Allow-Headers", "Range, x-transfer-password, x-download-ticket, x-claimant-token, Content-Type");
 	res.setHeader("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges");
 	res.setHeader("Access-Control-Max-Age", "86400");
 	res.sendStatus(204);
 });
 
 // HEAD handler for media preview.
-router.head("/:code/preview/:index", validateCode, async (req, res, next) => {
+// Opening a burn transfer's preview is its one-time access: it claims the
+// transfer for this receiver, exactly like a download would.
+async function claimBurnForPreview(req, res, transfer) {
+	if (!transfer.burnAfterDownload || isOwnerViaQuery(transfer, req)) return transfer;
+	const burnClaim = await claimBurnDownload(transfer, req);
+	if (!burnClaim?.transfer) {
+		res.status(410).json(buildErrorResponse(ERROR_CODES.ALREADY_DOWNLOADED));
+		return null;
+	}
+	if (burnClaim.claimedNow) announceBurnClaim(transfer.code, burnClaim.transfer);
+	return burnClaim.transfer;
+}
+
+router.head("/:code/preview/:index", rateLimitPreview, validateCode, async (req, res, next) => {
 	try {
 		const { code, index } = req.params;
 		const transfer = await findTransferByCode(code);
@@ -932,29 +1033,22 @@ router.head("/:code/preview/:index", validateCode, async (req, res, next) => {
 		const file = transfer.files[fileIndex];
 		const objectHead = await getObjectHeadFromR2(file.storedKey);
 		const totalBytes = Number(objectHead.ContentLength || file.size || 0);
-		const contentType = resolvePreviewContentType(file, objectHead.ContentType);
-		const normalizedContentType = String(contentType).toLowerCase().split(";")[0].trim();
-		const isMediaContentType = normalizedContentType.startsWith("audio/") || normalizedContentType.startsWith("video/");
-		const isPowerPoint = isPowerPointFile(file);
-		const dispositionType = isPowerPoint ? "attachment" : "inline";
+		const preview = classifyPreview(resolvePreviewContentType(file, objectHead.ContentType));
+		const contentType = preview.contentType;
+		const isMediaContentType = /^(audio|video)\//.test(contentType);
+		const dispositionType = isPowerPointFile(file) || preview.kind === "attachment" ? "attachment" : "inline";
 
-		logEvent("Preview HEAD request", `CODE: ${code}`, `FILE: ${file.originalName}`, `MIME: ${contentType}`, `BYTES: ${totalBytes}`, `IS_MEDIA: ${isMediaContentType}`);
-
-		applyPreviewEmbedHeaders(req, res);
+		applyPreviewEmbedHeaders(req, res, preview.kind);
 		res.setHeader("Content-Type", contentType);
-		res.setHeader("Content-Disposition", `${dispositionType}; filename="${sanitizeFilename(file.originalName || "preview")}"`);
+		res.setHeader("Content-Disposition", contentDisposition(dispositionType, sanitizeFilename(file.originalName || "preview")));
 		res.setHeader("Accept-Ranges", "bytes");
 		res.setHeader("Vary", "Range");
 		res.setHeader("Content-Length", String(totalBytes));
 
+		res.setHeader("Cache-Control", "private, no-store");
 		if (isMediaContentType) {
-			res.removeHeader("Content-Security-Policy");
-			res.removeHeader("X-Content-Type-Options");
 			res.removeHeader("Content-Encoding");
-			res.setHeader("Cache-Control", "public, max-age=3600, immutable");
 			res.setHeader("Timing-Allow-Origin", "*");
-		} else {
-			res.setHeader("Cache-Control", "private, max-age=300");
 		}
 
 		res.status(200).end();
@@ -965,10 +1059,10 @@ router.head("/:code/preview/:index", validateCode, async (req, res, next) => {
 	}
 });
 
-router.get("/:code/preview/:index", validateCode, async (req, res, next) => {
+router.get("/:code/preview/:index", rateLimitPreview, validateCode, async (req, res, next) => {
 	try {
 		const { code, index } = req.params;
-		const transfer = await findTransferByCode(code);
+		let transfer = await findTransferByCode(code);
 
 		const unavailableResponse = sendUnavailableTransferResponse(req, res, transfer);
 		if (unavailableResponse) {
@@ -980,6 +1074,9 @@ router.get("/:code/preview/:index", validateCode, async (req, res, next) => {
 			return res.status(passwordError.status).json(passwordError.body);
 		}
 
+		transfer = await claimBurnForPreview(req, res, transfer);
+		if (!transfer) return null;
+
 		const fileIndex = Number(index);
 		if (!Number.isInteger(fileIndex) || fileIndex < 0 || fileIndex >= transfer.files.length) {
 			logWarn("Invalid file index for preview", `CODE: ${code}`, `INDEX: ${fileIndex}`, `MAX: ${transfer.files?.length || 0}`);
@@ -987,13 +1084,8 @@ router.get("/:code/preview/:index", validateCode, async (req, res, next) => {
 		}
 
 		const file = transfer.files[fileIndex];
-		const rangeHeader = req.headers.range || "none";
-		const origin = req.get("origin") || "none";
-		logEvent("Preview request", `CODE: ${code}`, `FILE: ${file.originalName}`, `MIME: ${file.mimeType || "unknown"}`, `RANGE: ${rangeHeader}`, `ORIGIN: ${origin}`);
-
 		const objectHead = await getObjectHeadFromR2(file.storedKey);
 		const totalBytes = Number(objectHead.ContentLength || file.size || 0);
-		logEvent("Preview file size", `CODE: ${code}`, `BYTES: ${totalBytes}`, `R2_MIME: ${objectHead.ContentType || "unknown"}`);
 
 		const parsedRange = parseRangeHeader(req.headers.range, totalBytes);
 
@@ -1013,29 +1105,27 @@ router.get("/:code/preview/:index", validateCode, async (req, res, next) => {
 		);
 		const stream = await toReadable(objectResponse.Body);
 
-		const contentType = resolvePreviewContentType(file, objectResponse.ContentType);
-		const normalizedContentType = String(contentType).toLowerCase().split(";")[0].trim();
-		const isMediaContentType = normalizedContentType.startsWith("audio/") || normalizedContentType.startsWith("video/");
-		const isPowerPoint = isPowerPointFile(file);
-		const dispositionType = isPowerPoint ? "attachment" : "inline";
+		const preview = classifyPreview(resolvePreviewContentType(file, objectResponse.ContentType));
+		const contentType = preview.contentType;
+		const isMediaContentType = /^(audio|video)\//.test(contentType);
+		const dispositionType = isPowerPointFile(file) || preview.kind === "attachment" ? "attachment" : "inline";
 
-		logEvent("Preview serving", `CODE: ${code}`, `CONTENT_TYPE: ${contentType}`, `IS_MEDIA: ${isMediaContentType}`, `STATUS: ${parsedRange.value ? 206 : 200}`, `RANGE_START: ${parsedRange.value?.start ?? "full"}`, `DISPOSITION: ${dispositionType}`);
-
-		applyPreviewEmbedHeaders(req, res);
-		res.setHeader("Content-Type", contentType);
-		res.setHeader("Content-Disposition", `${dispositionType}; filename="${sanitizeFilename(file.originalName || "preview")}"`);
+		try {
+			applyPreviewEmbedHeaders(req, res, preview.kind);
+			res.setHeader("Content-Type", contentType);
+			res.setHeader("Content-Disposition", contentDisposition(dispositionType, sanitizeFilename(file.originalName || "preview")));
+		} catch (headerError) {
+			stream.destroy();
+			throw headerError;
+		}
 		res.setHeader("Accept-Ranges", "bytes");
 		res.setHeader("Vary", "Range");
-
+		// Previews can be password-protected or one-time: never let a shared cache keep them.
+		res.setHeader("Cache-Control", "private, no-store");
 		if (isMediaContentType) {
-			res.removeHeader("Content-Security-Policy");
-			res.removeHeader("X-Content-Type-Options");
 			res.removeHeader("Content-Encoding");
-			res.setHeader("Cache-Control", "public, max-age=3600, immutable");
-			res.setHeader("Timing-Allow-Origin", "*");
 			res.setHeader("Content-Encoding", "identity");
-		} else {
-			res.setHeader("Cache-Control", "private, max-age=300");
+			res.setHeader("Timing-Allow-Origin", "*");
 		}
 
 		if (parsedRange.value) {
@@ -1060,10 +1150,7 @@ router.get("/:code/preview/:index", validateCode, async (req, res, next) => {
 					logError("Preview stream read error", err.message, `CODE: ${code}`, `FILE: ${fileIndex}`, `MIME: ${contentType}`);
 					reject(err);
 				});
-				res.on("finish", () => {
-					logEvent("Preview stream complete", `CODE: ${code}`, `FILE: ${file.originalName}`, `BYTES: ${parsedRange.value?.length ?? totalBytes}`);
-					resolve();
-				});
+				res.on("finish", resolve);
 				res.on("error", (err) => {
 					logError("Preview response stream error", err.message, `CODE: ${code}`, `FILE: ${fileIndex}`, `MIME: ${contentType}`);
 					reject(err);
@@ -1086,4 +1173,10 @@ router.get("/:code/preview/:index", validateCode, async (req, res, next) => {
 });
 
 module.exports = router;
+module.exports.verifyTransferPassword = verifyTransferPassword;
+module.exports.getPasswordErrorResponse = getPasswordErrorResponse;
+module.exports.getProvidedTicket = getProvidedTicket;
+module.exports.claimBurnDownload = claimBurnDownload;
+module.exports.announceBurnClaim = announceBurnClaim;
 
+module.exports.classifyPreview = classifyPreview;

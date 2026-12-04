@@ -32,6 +32,7 @@ const adminRoutes = require("./routes/admin");
 const analyticsRoutes = require("./routes/analytics");
 const { startCleanupJob } = require("./services/cleanupService");
 const { errorHandler } = require("./middleware/errorHandler");
+const { rateLimitClientError } = require("./middleware/rateLimiter");
 const { ERROR_CODES, buildErrorResponse } = require("./utils/constants");
 const { logSuccess, logEvent, logWarn, logError } = require("./utils/logger");
 const { version } = require("./package.json");
@@ -155,11 +156,12 @@ function hostnameOf(origin) {
 }
 
 function isPlatformDeployOrigin(requestOrigin) {
-	const reqHost = hostnameOf(requestOrigin);
-	if (!reqHost) return false;
-	if (reqHost.includes("swiftshare")) return true;
+	const host = hostnameOf(requestOrigin);
+	if (!host) return false;
+	// Only this project's own deploys: a host on a known platform whose first
+	// label starts with "swiftshare" (e.g. swiftsharegg.vercel.app, previews).
 	for (const suffix of ALWAYS_ALLOWED_PLATFORM_SUFFIXES) {
-		if (reqHost === suffix || reqHost.endsWith(`.${suffix}`)) return true;
+		if (host.endsWith(`.${suffix}`) && /^swiftshare[a-z0-9-]*$/.test(host.slice(0, -(suffix.length + 1)))) return true;
 	}
 	return false;
 }
@@ -329,19 +331,21 @@ app.use(createTimingMiddleware());
 app.get("/api/ping", (req, res) => {
 	if (res.headersSent) return;
 	// Always respond immediately.
-	res.status(200).json({ pong: true, timestamp: Date.now() });
+	res.status(200).json({ pong: true, version, timestamp: Date.now() });
 });
 
-app.post("/api/client-error", (req, res) => {
+app.post("/api/client-error", rateLimitClientError, (req, res) => {
 	if (res.headersSent) return;
+	const length = Number(req.get("content-length") || 0);
+	if (length > 16 * 1024) return res.status(413).end();
+	const clip = (value, max) => (typeof value === "string" ? value.slice(0, max) : undefined);
 	const { message, stack, componentStack, url } = req.body || {};
 	logError("Client Side Error Reported", {
-		message,
-		stack,
-		componentStack,
-		url,
-		userAgent: req.headers["user-agent"],
-		ip: req.ip || req.headers["x-forwarded-for"]
+		message: clip(message, 500),
+		stack: clip(stack, 4000),
+		componentStack: clip(componentStack, 4000),
+		url: clip(url, 500),
+		userAgent: clip(req.headers["user-agent"], 300),
 	});
 	res.status(204).end();
 });
@@ -479,7 +483,7 @@ if (process.env.NODE_ENV === "test") {
 
 app.use((req, res) => {
 	const origin = req.headers.origin;
-	if (origin && !res.getHeader("Access-Control-Allow-Origin")) {
+	if (origin && isOriginAllowed(origin) && !res.getHeader("Access-Control-Allow-Origin")) {
 		res.setHeader("Access-Control-Allow-Origin", origin);
 		res.setHeader("Vary", "Origin");
 	}

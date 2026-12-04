@@ -5,7 +5,10 @@ const { getClientIp } = require("../utils/helpers");
 const { ERROR_CODES, buildErrorResponse } = require("../utils/constants");
 const { logEvent, logError } = require("../utils/logger");
 
-const isProduction = String(process.env.NODE_ENV || "").toLowerCase() === "production";
+// Rate limits are on everywhere except an explicit local development or test
+// run, so a missing or misspelt NODE_ENV in production can't switch them off.
+const nodeEnv = String(process.env.NODE_ENV || "").toLowerCase();
+const rateLimitsDisabled = nodeEnv === "development" || nodeEnv === "test";
 let devBypassLogged = false;
 
 function createRedisClient() {
@@ -46,6 +49,12 @@ const textShareLimiter = createLimiter(60, "1 h", "swiftshare:rl:text");
 const passwordLimiter = createLimiter(30, "10 m", "swiftshare:rl:password");
 const pageViewLimiter = createLimiter(120, "1 h", "swiftshare:rl:pv");
 const adminLoginLimiter = createLimiter(5, "15 m", "swiftshare:rl:admin:login");
+// Media previews make many range requests, so this is far more generous than downloads.
+const previewLimiter = createLimiter(600, "1 h", "swiftshare:rl:preview");
+// Status/activity polling by open sender and receiver pages.
+const lookupLimiter = createLimiter(900, "1 h", "swiftshare:rl:lookup");
+const reportLimiter = createLimiter(10, "1 h", "swiftshare:rl:report");
+const clientErrorLimiter = createLimiter(30, "1 h", "swiftshare:rl:client-error");
 
 const RATE_LIMIT_MESSAGE = "Rate limit active: You are sending files too quickly. Please wait a moment.";
 
@@ -220,7 +229,7 @@ setInterval(() => {
 function createRateLimitMiddleware(limiter, fallbackLimit = IP_RATE_LIMIT_MAX_REQUESTS, fallbackWindowMs = IP_RATE_LIMIT_WINDOW_MS) {
 	return async (req, res, next) => {
 		try {
-			if (!isProduction) {
+			if (rateLimitsDisabled) {
 				if (!devBypassLogged) {
 					devBypassLogged = true;
 					logEvent("Dev Mode: rate limiting disabled");
@@ -358,6 +367,10 @@ module.exports = {
 	rateLimitText: createRateLimitMiddleware(textShareLimiter),
 	rateLimitPassword: createRateLimitMiddleware(passwordLimiter),
 	rateLimitPageView: createRateLimitMiddleware(pageViewLimiter, 120, 60 * 60 * 1000),
+	rateLimitPreview: createRateLimitMiddleware(previewLimiter, 600),
+	rateLimitLookup: createRateLimitMiddleware(lookupLimiter, 900),
+	rateLimitReport: createRateLimitMiddleware(reportLimiter, 10),
+	rateLimitClientError: createRateLimitMiddleware(clientErrorLimiter, 30),
 	rateLimitAdminLogin,
 	recordAdminLoginFailure,
 	clearAdminLoginFailures,

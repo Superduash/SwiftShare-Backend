@@ -7,6 +7,7 @@ const { bindSocketToRoom } = require("../config/socket");
 const { rateLimitText } = require("../middleware/rateLimiter");
 const uploadModule = require("./upload");
 const Transfer = require("../models/Transfer");
+const { schemas, validateBody } = require("../utils/schemas");
 const { sanitizeFilename } = require("../utils/helpers");
 const { sanitizeString, validateTextContent } = require("../middleware/inputValidator");
 const { ERROR_CODES, buildErrorResponse } = require("../utils/constants");
@@ -24,7 +25,7 @@ function trimNonString(value) {
 	return typeof value === "string" ? value : "";
 }
 
-router.post("/share", rateLimitText, async (req, res) => {
+router.post("/share", rateLimitText, validateBody(schemas.textShare), async (req, res) => {
 	if (!isR2Configured) {
 		return res
 			.status(503)
@@ -117,7 +118,7 @@ router.post("/share", rateLimitText, async (req, res) => {
 		// the snippet immediately without needing to hit R2. This is safe because
 		// text shares are capped (MAX_TEXT_BYTES) and stored as UTF-8.
 		try {
-			await Transfer.updateOne({ code }, { $set: { 'files.0.inlineContent': sanitizedText } });
+			await Transfer.updateOne({ code, isDeleted: false }, { $set: { 'files.0.inlineContent': sanitizedText } });
 		} catch (err) {
 			logError('Failed to persist inline text for transfer', err, `CODE: ${code}`);
 		}
@@ -128,7 +129,7 @@ router.post("/share", rateLimitText, async (req, res) => {
 		logError("Text snippet share failed", error);
 		const status = error?.status || 500;
 		const errorCode = error?.errorCode || ERROR_CODES.SERVER_ERROR;
-		return res.status(status).json(buildErrorResponse(errorCode, error.message));
+		return res.status(status).json(buildErrorResponse(errorCode, status < 500 ? error.message : undefined));
 	}
 });
 

@@ -9,6 +9,8 @@ const { ERROR_CODES, buildErrorResponse } = require("../utils/constants");
 const { getObjectFromR2 } = require("../services/fileManager");
 const { emitToRoom } = require("../config/socket");
 const { logError } = require("../utils/logger");
+const { isValidDownloadTicket } = require("../utils/signedToken");
+const download = require("./download");
 
 const router = express.Router();
 
@@ -41,6 +43,60 @@ function shouldRecordView(code, fingerprint) {
 	return true;
 }
 
+async function findCurrentTransfer(code) {
+	const active = await Transfer.findOne({ code, isDeleted: false }).lean();
+	if (active) return active;
+	return Transfer.findOne({ code }).sort({ createdAt: -1 }).lean();
+}
+
+// Who may see a password-protected transfer's names and text: the sender, the
+// burn claimant, a holder of a signed download ticket, or someone sending the
+// right password (wrong guesses count toward the 15-minute lock).
+async function checkProtectedAccess(req, transfer) {
+	if (!transfer.passwordProtected) return { ok: true };
+	if (validateOwnershipToken(transfer, req) || isBurnClaimOwner(transfer, req)) return { ok: true };
+	if (isValidDownloadTicket(download.getProvidedTicket(req), transfer)) return { ok: true };
+	const provided = req.get("x-transfer-password");
+	if (typeof provided !== "string" || !provided) return { ok: false, error: null };
+	const result = await download.verifyTransferPassword(transfer, provided);
+	return result.ok ? { ok: true } : { ok: false, error: result.error };
+}
+
+function maskedName(file, index) {
+	const match = /\.[A-Za-z0-9]{1,10}$/.exec(String(file?.originalName || ""));
+	return `Protected file ${index + 1}${match ? match[0].toLowerCase() : ""}`;
+}
+
+function publicFiles(transfer, hideNames) {
+	return (transfer.files || []).map((file, index) => ({
+		name: hideNames ? maskedName(file, index) : file.originalName,
+		size: file.size,
+		type: file.mimeType,
+		icon: file.icon,
+	}));
+}
+
+async function readTextFile(file, maxBytes = Infinity) {
+	if (file.inlineContent) return String(file.inlineContent || "");
+	const response = await getObjectFromR2(file.storedKey);
+	const stream = response?.Body || response?.body;
+	if (!stream) return null;
+	const chunks = [];
+	let total = 0;
+	for await (const chunk of stream) {
+		const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+		total += buf.length;
+		chunks.push(buf);
+		if (total > maxBytes) break;
+	}
+	return Buffer.concat(chunks).toString("utf-8");
+}
+
+function isTextShare(transfer) {
+	return Array.isArray(transfer.files) && transfer.files.length === 1
+		&& String(transfer.files[0].originalName || "").endsWith(".txt");
+}
+
 function isBurnLockedForRequester(transfer, req) {
 	if (!transfer?.burnAfterDownload || !transfer?.burnClaimOwner || transfer?.isDeleted) {
 		return false;
@@ -58,10 +114,7 @@ router.get("/:code", rateLimitCodeLookup, rateLimitMetadata, validateCode, async
 	try {
 		const { code } = req.params;
 		const clientIp = getClientIp(req);
-		let transfer = await Transfer.findOne({ code, isDeleted: false }).lean();
-		if (!transfer) {
-			transfer = await Transfer.findOne({ code }).sort({ createdAt: -1 }).lean();
-		}
+		let transfer = await findCurrentTransfer(code);
 
 		if (!transfer) {
 			recordCodeLookupFailure(clientIp);
@@ -143,12 +196,7 @@ router.get("/:code", rateLimitCodeLookup, rateLimitMetadata, validateCode, async
 			if (!isSender) {
 				recordCodeLookupFailure(clientIp);
 			}
-			const expiredFiles = (transfer.files || []).map((file) => ({
-				name: file.originalName,
-				size: file.size,
-				type: file.mimeType,
-				icon: file.icon,
-			}));
+			const expiredFiles = publicFiles(transfer, Boolean(transfer.passwordProtected) && !isSender);
 			return res.status(200).json({
 				code: transfer.code,
 				status: "EXPIRED",
@@ -210,85 +258,39 @@ router.get("/:code", rateLimitCodeLookup, rateLimitMetadata, validateCode, async
 			emitToRoom(code, "activity-updated", { code, event: "viewed" });
 		}
 
-		// Inline small text shares to save a round-trip.
+		// Inline small text shares to save a round-trip. Protected shares need the
+		// password (or a ticket); burn shares are only revealed to their claimant,
+		// and opening the page with a claimant token is what claims them.
+		const access = await checkProtectedAccess(req, transfer);
 		let textPayload = null;
-		try {
-			if (transfer.files && transfer.files.length === 1 && transfer.files[0].originalName.endsWith('.txt')) {
-				const file = transfer.files[0];
-				// Decrypt inline content if password validation passes.
-				if (file.inlineContent) {
-					let allowedInline = true;
-					if (transfer.passwordProtected) {
-						if (!validateOwnershipToken(transfer, req) && !isBurnClaimOwner(transfer, req)) {
-							const providedPassword = req.headers['x-transfer-password'];
-							if (!providedPassword) allowedInline = false;
-							else {
-								const bcrypt = require('bcryptjs');
-								allowedInline = Boolean(transfer.passwordHash && await bcrypt.compare(providedPassword, transfer.passwordHash));
-							}
-						}
-					}
-					if (allowedInline) {
-						textPayload = {
-							content: String(file.inlineContent || ''),
-							title: file.originalName.replace(/\.txt$/i, ''),
-						};
-					}
-				} else {
-					let allowed = true;
-					if (transfer.passwordProtected) {
-						if (!validateOwnershipToken(transfer, req) && !isBurnClaimOwner(transfer, req)) {
-							const providedPassword = req.headers['x-transfer-password'];
-							if (!providedPassword) allowed = false;
-							else {
-								const bcrypt = require('bcryptjs');
-								allowed = Boolean(transfer.passwordHash && await bcrypt.compare(providedPassword, transfer.passwordHash));
-							}
-						}
-					}
-					if (allowed) {
-						try {
-							const response = await getObjectFromR2(file.storedKey);
-							const stream = response?.Body || response?.body;
-							if (stream) {
-								const chunks = [];
-								let total = 0;
-								for await (const chunk of stream) {
-									const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-									total += buf.length;
-									chunks.push(buf);
-									// Cap size of inlined text.
-									if (total > 256 * 1024) { // 256KB
-										break;
-									}
-								}
-								textPayload = {
-									content: Buffer.concat(chunks).toString('utf-8'),
-									title: file.originalName.replace(/\.txt$/i, ''),
-								};
-							}
-						} catch (err) {
-							// Ignore failures to inline text; frontend can fetch via /text route.
-							logError('Failed to inline text content for metadata', err, `CODE: ${code}`);
-						}
+		if (access.ok && isTextShare(transfer)) {
+			try {
+				let canReadText = true;
+				if (transfer.burnAfterDownload && !isSender && !isBurnClaimOwner(transfer, req)) {
+					const claim = await download.claimBurnDownload(transfer, req);
+					canReadText = Boolean(claim?.transfer);
+					if (claim?.claimedNow) download.announceBurnClaim(code, claim.transfer);
+				}
+				if (canReadText) {
+					const file = transfer.files[0];
+					const content = await readTextFile(file, 256 * 1024);
+					if (content !== null) {
+						textPayload = { content, title: file.originalName.replace(/\.txt$/i, "") };
 					}
 				}
+			} catch (err) {
+				// Non-fatal: the frontend can fetch via the /text route.
+				logError("Failed to inline text content for metadata", err, `CODE: ${code}`);
 			}
-		} catch (err) {
-			// Non-fatal - continue without textPayload
-			logError('Error while attempting to include text in metadata', err, `CODE: ${code}`);
 		}
 
 		return res.status(200).json({
 			code: transfer.code,
 			status: (transfer.burnAfterDownload && !validateOwnershipToken(transfer, req) && isBurnClaimOwner(transfer, req)) ? "ACTIVE" : getTransferStatus(transfer),
 			passwordProtected: Boolean(transfer.passwordProtected),
-			files: (transfer.files || []).map((file) => ({
-				name: file.originalName,
-				size: file.size,
-				type: file.mimeType,
-				icon: file.icon,
-			})),
+			filesHidden: !access.ok,
+			passwordLocked: Boolean(access.error && access.error.status === 429),
+			files: publicFiles(transfer, !access.ok),
 			totalSize: transfer.totalSize,
 			fileCount: transfer.fileCount,
 			expiresAt: transfer.expiresAt,
@@ -311,18 +313,15 @@ router.get("/:code/text", rateLimitCodeLookup, validateCode, async (req, res, ne
 	try {
 		const { code } = req.params;
 		const clientIp = getClientIp(req);
-		let transfer = await Transfer.findOne({ code, isDeleted: false }).lean();
-		if (!transfer) {
-			transfer = await Transfer.findOne({ code }).sort({ createdAt: -1 }).lean();
-		}
+		let transfer = await findCurrentTransfer(code);
 
 		if (!transfer) {
 			recordCodeLookupFailure(clientIp);
 			return res.status(404).json(buildErrorResponse(ERROR_CODES.TRANSFER_NOT_FOUND));
 		}
 
+		const isSender = validateOwnershipToken(transfer, req);
 		if (transfer.isDeleted) {
-			const isSender = validateOwnershipToken(transfer, req);
 			const isClaimant = transfer.burnAfterDownload && isBurnClaimOwner(transfer, req);
 			if (!isSender && !isClaimant) {
 				return res.status(410).json(buildErrorResponse(ERROR_CODES.ALREADY_DOWNLOADED));
@@ -333,63 +332,37 @@ router.get("/:code/text", rateLimitCodeLookup, validateCode, async (req, res, ne
 			return res.status(410).json(buildErrorResponse(ERROR_CODES.TRANSFER_EXPIRED));
 		}
 
-		// Check if it's a text share (single .txt file)
-		if (!transfer.files || transfer.files.length !== 1 || !transfer.files[0].originalName.endsWith('.txt')) {
+		if (!isTextShare(transfer)) {
 			return res.status(400).json(buildErrorResponse(ERROR_CODES.INVALID_REQUEST, "Not a text share"));
 		}
 
-		// Check password if protected
-		if (transfer.passwordProtected) {
-			if (!validateOwnershipToken(transfer, req) && !isBurnClaimOwner(transfer, req)) {
-				const providedPassword = req.headers['x-transfer-password'];
-				if (!providedPassword) {
-					return res.status(401).json(buildErrorResponse(ERROR_CODES.PASSWORD_REQUIRED));
-				}
+		const access = await checkProtectedAccess(req, transfer);
+		if (!access.ok) {
+			const error = access.error || { status: 401, body: buildErrorResponse(ERROR_CODES.PASSWORD_REQUIRED) };
+			return res.status(error.status).json(error.body);
+		}
 
-				const bcrypt = require("bcryptjs");
-				const passwordMatches = Boolean(
-					transfer.passwordHash && await bcrypt.compare(providedPassword, transfer.passwordHash)
-				);
-
-				if (!passwordMatches) {
-					return res.status(401).json(buildErrorResponse(ERROR_CODES.INVALID_PASSWORD));
-				}
+		// Burn text is a one-time read: only the claimant gets it.
+		if (transfer.burnAfterDownload && !transfer.isDeleted && !isSender && !isBurnClaimOwner(transfer, req)) {
+			const claim = await download.claimBurnDownload(transfer, req);
+			if (!claim?.transfer) {
+				return res.status(410).json(buildErrorResponse(ERROR_CODES.ALREADY_DOWNLOADED));
 			}
+			if (claim.claimedNow) download.announceBurnClaim(code, claim.transfer);
 		}
 
-		// Retrieve text content.
 		const file = transfer.files[0];
-		if (file.inlineContent) {
-			return res.status(200).json({
-				success: true,
-				data: {
-					content: String(file.inlineContent || ''),
-					title: file.originalName.replace(/\.txt$/i, ''),
-				},
-			});
-		}
-
-		const response = await getObjectFromR2(file.storedKey);
-		const stream = response?.Body || response?.body;
-
-		if (!stream) {
+		const content = await readTextFile(file);
+		if (content === null) {
 			return res.status(404).json(buildErrorResponse(ERROR_CODES.FILE_NOT_FOUND));
 		}
-
-		// Convert stream to string
-		const chunks = [];
-		for await (const chunk of stream) {
-			const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-			chunks.push(buf);
-		}
-		const textContent = Buffer.concat(chunks).toString('utf-8');
 
 		return res.status(200).json({
 			success: true,
 			data: {
-				content: textContent,
-				title: file.originalName.replace(/\.txt$/i, ''),
-			}
+				content,
+				title: file.originalName.replace(/\.txt$/i, ""),
+			},
 		});
 	} catch (error) {
 		return next(error);
