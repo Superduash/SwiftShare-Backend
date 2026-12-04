@@ -165,6 +165,33 @@ async function cleanupAbandonedUploads(batchSize) {
 	return removed;
 }
 
+// Privacy retention: 30 days after a transfer ends, drop the IP addresses kept
+// for its activity log and nearby matching. The rest of the record (code, file
+// names and sizes, times) stays for statistics and abuse reports.
+const IP_RETENTION_DAYS = 30;
+
+async function scrubOldIpAddresses(batchSize) {
+	const cutoff = new Date(Date.now() - IP_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+	const stale = await Transfer.find(
+		{ isDeleted: true, updatedAt: { $lt: cutoff }, senderIp: { $nin: ["", null] } },
+		{ _id: 1 },
+	).limit(batchSize).lean();
+	if (stale.length === 0) return 0;
+	const ids = stale.map((t) => t._id);
+	const result = await Transfer.updateMany(
+		{ _id: { $in: ids } },
+		{ $set: { senderIp: "", networkKey: "" } },
+		{ timestamps: false },
+	);
+	// Array update only where an activity log exists ($[] needs the field).
+	await Transfer.updateMany(
+		{ _id: { $in: ids }, "activity.0": { $exists: true } },
+		{ $set: { "activity.$[].ip": "" } },
+		{ timestamps: false },
+	);
+	return result.modifiedCount || 0;
+}
+
 async function runCleanup() {
 	// Re-entrancy guard: if a previous run is still going (e.g. R2 outage made it slow),
 	// skip rather than pile up overlapping passes.
@@ -209,6 +236,11 @@ async function runCleanup() {
 			.lean();
 
 		await runWithConcurrency(staleClaimedTransfers, finalizeStaleBurn, parallelism);
+
+		const scrubbedIps = await scrubOldIpAddresses(batchSize);
+		if (scrubbedIps > 0) {
+			logEvent(`Cleanup removed IP addresses from ${scrubbedIps} old transfers`);
+		}
 
 		const abandonedUploads = await cleanupAbandonedUploads(batchSize);
 		if (abandonedUploads > 0) {
