@@ -48,7 +48,7 @@ const statsLimiter = createLimiter(30, "1 h", "swiftshare:rl:stats");
 const textShareLimiter = createLimiter(60, "1 h", "swiftshare:rl:text");
 const passwordLimiter = createLimiter(30, "10 m", "swiftshare:rl:password");
 const pageViewLimiter = createLimiter(120, "1 h", "swiftshare:rl:pv");
-const adminLoginLimiter = createLimiter(5, "15 m", "swiftshare:rl:admin:login");
+const adminLoginLimiter = createLimiter(25, "5 m", "swiftshare:rl:admin:login");
 // Media previews make many range requests, so this is far more generous than downloads.
 const previewLimiter = createLimiter(600, "1 h", "swiftshare:rl:preview");
 // Status/activity polling by open sender and receiver pages.
@@ -93,14 +93,9 @@ function recordAdminLoginFailure(ip) {
 	entry.failures += 1;
 	entry.failures24h += 1;
 
-	// Progressive lockout:
-	// 5 failures -> 15 min lockout
-	// 10 failures in 24h -> 1 hr lockout
-	if (entry.failures24h >= 10) {
-		entry.lockedUntil = now + 60 * 60 * 1000; // 1 hour
-		entry.failures = 0;
-	} else if (entry.failures >= 5) {
-		entry.lockedUntil = now + 15 * 60 * 1000; // 15 mins
+	// 5 failed attempts -> 2 minute lockout
+	if (entry.failures >= 5) {
+		entry.lockedUntil = now + 2 * 60 * 1000;
 		entry.failures = 0;
 	}
 
@@ -328,7 +323,7 @@ function rateLimitAdminLogin(req, res, next) {
 				next();
 			}).catch((err) => {
 				logError("Admin Redis rate limiter failed, falling back to in-memory", err);
-				const fallback = ipBasedRateLimit(`admin_login:${ip}`, 5, 15 * 60 * 1000);
+				const fallback = ipBasedRateLimit(`admin_login:${ip}`, 25, 5 * 60 * 1000);
 				if (!fallback.success) {
 					const retryAfter = Math.max(1, Math.ceil(((fallback.resetAt || Date.now() + 900000) - Date.now()) / 1000));
 					res.setHeader("Retry-After", String(retryAfter));

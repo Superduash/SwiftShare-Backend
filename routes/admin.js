@@ -418,6 +418,53 @@ router.post('/2fa/disable', requireAdmin, async (req, res) => {
 });
 
 /**
+ * POST /api/admin/2fa/backup-codes/regenerate
+ */
+router.post('/2fa/backup-codes/regenerate', requireAdmin, async (req, res) => {
+	try {
+		const { password, token } = req.body || {};
+		const settings = await AdminSettings.findOne({ key: 'global' });
+
+		if (!settings || !settings.twoFactorEnabled) {
+			return res.status(400).json({ error: 'Two-factor authentication is not enabled.' });
+		}
+
+		const isPassValid = await isAdminPasswordValid(password);
+		const isTokenValid = (token && settings.twoFactorSecret)
+			? await consumeTotp(String(token).trim(), settings.twoFactorSecret)
+			: false;
+
+		if (!isPassValid && !isTokenValid) {
+			return res.status(401).json({ error: 'Enter your admin password or current 2FA code to regenerate backup codes.' });
+		}
+
+		const backupCodes = generateBackupCodes(8);
+		settings.backupCodes = backupCodes.map((code) => ({
+			codeHash: crypto.createHash('sha256').update(code.toUpperCase().replace(/\s/g, '')).digest('hex'),
+			used: false,
+		}));
+		await settings.save();
+
+		await AdminAudit.create({
+			action: '2fa_backup_regenerated',
+			username: req.admin.username,
+			ipMasked: maskIp(getClientIp(req)),
+			ua: getDeviceName(req.get('user-agent') || ''),
+		}).catch(() => {});
+
+		logEvent('Admin 2FA backup codes regenerated', `USER: ${req.admin.username}`);
+
+		return res.status(200).json({
+			backupCodes,
+			backupCodesRemaining: backupCodes.length,
+		});
+	} catch (error) {
+		logError('2FA backup regenerate error', error);
+		return res.status(500).json({ error: 'Failed to regenerate backup codes' });
+	}
+});
+
+/**
  * GET /api/admin/session
  */
 router.get('/session', requireAdmin, (req, res) => {
