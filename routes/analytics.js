@@ -38,18 +38,34 @@ const ALLOWED_ROUTE_PATTERNS = [
 	'/changelog',
 ];
 
-// Session deduplication cache (sid + route within 30s)
-const pvDedupMap = new Map();
-const PV_DEDUP_WINDOW_MS = 30 * 1000;
+// Views work like video views: one person on one page counts once per
+// 30 minutes, however often they reload. The in-memory map catches rapid
+// repeats cheaply; the database check makes it hold across restarts and
+// against scripted repeats that skip the browser's own guard.
+const VIEW_WINDOW_MS = 30 * 60 * 1000;
+const MAX_RECENT_VIEWS = 20000;
+const recentViews = new Map(); // `${viewer}:${route}` -> timestamp
 
 setInterval(() => {
-	const now = Date.now();
-	for (const [key, timestamp] of pvDedupMap) {
-		if (now - timestamp > PV_DEDUP_WINDOW_MS) {
-			pvDedupMap.delete(key);
-		}
+	const cutoff = Date.now() - VIEW_WINDOW_MS;
+	for (const [key, timestamp] of recentViews) {
+		if (timestamp < cutoff) recentViews.delete(key);
 	}
-}, 60 * 1000).unref();
+}, 5 * 60 * 1000).unref();
+
+function rememberView(key, now) {
+	if (recentViews.size >= MAX_RECENT_VIEWS) {
+		recentViews.delete(recentViews.keys().next().value);
+	}
+	recentViews.set(key, now);
+}
+
+async function viewedRecently(route, vid, dayHash, since) {
+	const viewer = vid ? { vid } : dayHash ? { dayHash } : null;
+	if (!viewer) return false;
+	const hit = await PageView.exists({ ...viewer, route, ts: { $gte: since } }).catch(() => null);
+	return Boolean(hit);
+}
 
 function normalizeRoutePattern(rawRoute) {
 	if (!rawRoute || typeof rawRoute !== 'string') return '';
@@ -111,9 +127,10 @@ function queueVisitEmit(visitData) {
 }
 
 /**
- * POST /api/analytics/pv — Privacy-preserving PageView collection
+ * POST /api/v (and the older /api/analytics/pv): record one page view.
+ * The neutral /api/v path isn't caught by ad-blocker rules for "analytics".
  */
-router.post('/pv', rateLimitPageView, async (req, res) => {
+router.post(['/', '/pv'], rateLimitPageView, async (req, res) => {
 	// Always return 204 fast to keep client beacon/fetch unblocked
 	res.status(204).end();
 
@@ -133,13 +150,7 @@ router.post('/pv', rateLimitPageView, async (req, res) => {
 		if (!normalizedRoute) return; // Drop unknown routes
 
 		const sid = String(body.sid || '').slice(0, 64).trim();
-		const dedupKey = `${sid}:${normalizedRoute}`;
 		const now = Date.now();
-
-		if (sid && pvDedupMap.has(dedupKey) && now - pvDedupMap.get(dedupKey) < PV_DEDUP_WINDOW_MS) {
-			return; // Deduplicate repeat beacons within 30s
-		}
-		if (sid) pvDedupMap.set(dedupKey, now);
 
 		const ip = getClientIp(req) || '';
 		const uaString = req.get('user-agent') || '';
@@ -156,6 +167,13 @@ router.post('/pv', rateLimitPageView, async (req, res) => {
 
 		const salt = process.env.ANALYTICS_HASH_SALT || '';
 		const dayHash = computeDailyHash(salt, ip, uaString);
+
+		// Same person, same page, within 30 minutes: already counted.
+		const viewerKey = `${vid || dayHash || sid}:${normalizedRoute}`;
+		const lastSeen = recentViews.get(viewerKey);
+		if (lastSeen && now - lastSeen < VIEW_WINDOW_MS) return;
+		rememberView(viewerKey, now);
+		if (await viewedRecently(normalizedRoute, vid, dayHash, new Date(now - VIEW_WINDOW_MS))) return;
 
 		const utmSource = String(body.utm_source || body.utm?.source || '').slice(0, 64).trim();
 		const utmMedium = String(body.utm_medium || body.utm?.medium || '').slice(0, 64).trim();

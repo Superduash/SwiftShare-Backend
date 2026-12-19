@@ -161,4 +161,42 @@ describe('Admin Authentication & Security', () => {
       expect(res.status).toBe(204);
     });
   });
+
+  describe('Views count like video views', () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
+    const sendView = (route, vid) => request(app)
+      .post('/api/v')
+      .set('Content-Type', 'text/plain')
+      .set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36')
+      .send(JSON.stringify({ route, vid, sid: crypto.randomUUID() }));
+
+    beforeEach(() => {
+      PageView.create.mockClear();
+      jest.spyOn(PageView, 'exists').mockResolvedValue(null);
+    });
+
+    it('counts a reload of the same page by the same person once', async () => {
+      const vid = crypto.randomUUID();
+      expect((await sendView('/', vid)).status).toBe(204);
+      await sendView('/', vid);
+      await sendView('/', vid);
+      await settle();
+      expect(PageView.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('counts a different page by the same person', async () => {
+      const vid = crypto.randomUUID();
+      await sendView('/', vid);
+      await sendView('/join', vid);
+      await settle();
+      expect(PageView.create).toHaveBeenCalledTimes(2);
+    });
+
+    it('skips a view already stored in the last 30 minutes', async () => {
+      PageView.exists.mockResolvedValue({ _id: 'x' });
+      await sendView('/faq', crypto.randomUUID());
+      await settle();
+      expect(PageView.create).not.toHaveBeenCalled();
+    });
+  });
 });

@@ -372,6 +372,7 @@ app.use("/api/stats", statsRoutes);
 app.use("/api/text", textRoutes);
 app.use("/api/admin", adminRoutes);
 app.use("/api/analytics", analyticsRoutes);
+app.use("/api/v", analyticsRoutes);
 
 function getMongoStatus() {
 	return mongoose.connection.readyState === 1 ? "connected" : "disconnected";
