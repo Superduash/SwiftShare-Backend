@@ -35,6 +35,7 @@ const ALLOWED_ROUTE_PATTERNS = [
 	'/share-text-and-code-snippets',
 	'/airdrop-alternative',
 	'/report-abuse',
+	'/changelog',
 ];
 
 // Session deduplication cache (sid + route within 30s)

@@ -80,6 +80,6 @@ services:
       - key: ANALYTICS_HASH_SALT
         sync: false
       - key: ADMIN_SESSION_TTL_MINUTES
-        value: "120"
+        value: "129600"
       - key: ADMIN_TIMEZONE
         value: "Asia/Kolkata"

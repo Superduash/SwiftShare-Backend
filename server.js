@@ -605,7 +605,8 @@ function startServer() {
 		// Prevent free tier sleep.
 		const externalUrl = process.env.RENDER_EXTERNAL_URL;
 		if (externalUrl) {
-			const PING_INTERVAL_MS = 14 * 60 * 1000;
+			// Render's free tier sleeps after 15 idle minutes; 10 leaves room for a slow ping.
+			const PING_INTERVAL_MS = 10 * 60 * 1000;
 			const THROTTLE_BACKOFF_MS = 5 * 60 * 1000; // 5 extra min on 429
 			let pingTimer = null;
 
@@ -649,7 +650,7 @@ function startServer() {
 
 			// Warmup ping on startup.
 			schedulePing(30_000);
-			logSuccess(`Keep-alive active — pinging ${externalUrl}/api/ping every 14m`);
+			logSuccess(`Keep-alive active — pinging ${externalUrl}/api/ping every 10m`);
 		}
 	});
 }

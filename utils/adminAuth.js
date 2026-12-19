@@ -206,6 +206,33 @@ function parseUserAgent(uaString = '') {
 	};
 }
 
+// Sessions confirmed in the database recently, so each admin panel request
+// doesn't need a Mongo round-trip. Logout / logout-all evict entries.
+const SESSION_CACHE_TTL_MS = 5 * 60 * 1000;
+const sessionCache = new Map(); // jti -> checkedAt
+
+function rememberSession(jti) {
+	sessionCache.set(jti, Date.now());
+	if (sessionCache.size > 200) {
+		const oldest = sessionCache.keys().next().value;
+		sessionCache.delete(oldest);
+	}
+}
+
+function forgetSession(jti) {
+	if (jti) sessionCache.delete(jti);
+	else sessionCache.clear();
+}
+
+/**
+ * Session length. Default 90 days: one admin, password login, stays signed
+ * in on their browser. Override with ADMIN_SESSION_TTL_MINUTES.
+ */
+function getSessionTtlMinutes() {
+	const value = parseInt(process.env.ADMIN_SESSION_TTL_MINUTES, 10);
+	return Number.isFinite(value) && value > 0 ? value : 90 * 24 * 60;
+}
+
 /**
  * requireAdmin Express Middleware
  */
@@ -237,9 +264,14 @@ async function requireAdmin(req, res, next) {
 
 	// Verify session exists in database (supports revocation / logout-all)
 	try {
-		const session = await AdminSession.findOne({ jti: payload.jti }).lean();
-		if (!session) {
-			return res.status(401).json({ error: 'Unauthorized: Session revoked' });
+		const checkedAt = sessionCache.get(payload.jti);
+		if (!checkedAt || Date.now() - checkedAt > SESSION_CACHE_TTL_MS) {
+			const session = await AdminSession.findOne({ jti: payload.jti }, { _id: 1 }).lean();
+			if (!session) {
+				sessionCache.delete(payload.jti);
+				return res.status(401).json({ error: 'Unauthorized: Session revoked' });
+			}
+			rememberSession(payload.jti);
 		}
 
 		req.admin = {
@@ -261,4 +293,7 @@ module.exports = {
 	maskIp,
 	parseUserAgent,
 	requireAdmin,
+	getSessionTtlMinutes,
+	rememberSession,
+	forgetSession,
 };

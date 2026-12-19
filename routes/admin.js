@@ -22,6 +22,9 @@ const {
 	signAdminToken,
 	requireAdmin,
 	maskIp,
+	getSessionTtlMinutes,
+	rememberSession,
+	forgetSession,
 } = require('../utils/adminAuth');
 const {
 	rateLimitAdminLogin,
@@ -85,6 +88,30 @@ async function isAdminPasswordValid(password) {
 	if (typeof password !== 'string' || !password) return false;
 	const configuredHash = process.env.ADMIN_PASSWORD_HASH || DUMMY_BCRYPT_HASH;
 	return bcrypt.compare(password, configuredHash);
+}
+
+// Creates a session row and its signed token.
+async function createAdminSession(username, ipMasked, ua) {
+	const nowMs = Date.now();
+	const expSec = Math.floor((nowMs + getSessionTtlMinutes() * 60 * 1000) / 1000);
+	const jti = crypto.randomUUID();
+	const token = signAdminToken({
+		sub: 'admin',
+		username,
+		jti,
+		iat: Math.floor(nowMs / 1000),
+		exp: expSec,
+	});
+	await AdminSession.create({
+		jti,
+		username,
+		ipMasked,
+		ua,
+		createdAt: new Date(nowMs),
+		expiresAt: new Date(expSec * 1000),
+	});
+	rememberSession(jti);
+	return { token, jti, expSec };
 }
 
 // CSV cells: quote everything and neutralise spreadsheet formulas.
@@ -218,30 +245,10 @@ router.post('/login', rateLimitAdminLogin, async (req, res) => {
 	// Login Successful: Clear failure tracker
 	clearAdminLoginFailures(ip);
 
-	const ttlMinutes = parseInt(process.env.ADMIN_SESSION_TTL_MINUTES, 10) || 120;
-	const nowMs = Date.now();
-	const expSec = Math.floor((nowMs + ttlMinutes * 60 * 1000) / 1000);
-	const jti = crypto.randomUUID();
+	const { token, expSec } = await createAdminSession(configuredUsername, ipMasked, ua);
 
-	const token = signAdminToken({
-		sub: 'admin',
-		username: configuredUsername,
-		jti,
-		iat: Math.floor(nowMs / 1000),
-		exp: expSec,
-	});
-
-	// Save session in DB
-	await AdminSession.create({
-		jti,
-		username: configuredUsername,
-		ipMasked,
-		ua,
-		createdAt: new Date(nowMs),
-		expiresAt: new Date(expSec * 1000),
-	});
-
-	await AdminAudit.create({
+	// Audit write doesn't block the response.
+	AdminAudit.create({
 		action: 'login_success',
 		username: configuredUsername,
 		ipMasked,
@@ -467,12 +474,39 @@ router.post('/2fa/backup-codes/regenerate', requireAdmin, async (req, res) => {
 /**
  * GET /api/admin/session
  */
-router.get('/session', requireAdmin, (req, res) => {
-	res.status(200).json({
-		ok: true,
-		username: req.admin.username,
-		expiresAt: new Date(req.admin.exp * 1000).toISOString(),
-	});
+// Sliding session: once a token has used up a third of its lifetime, swap it
+// for a fresh one, so an admin who opens the panel now and then stays signed in.
+router.get('/session', requireAdmin, async (req, res) => {
+	try {
+		const nowSec = Math.floor(Date.now() / 1000);
+		const ttlSec = getSessionTtlMinutes() * 60;
+		const remaining = req.admin.exp - nowSec;
+		if (remaining < (ttlSec * 2) / 3) {
+			const ipMasked = maskIp(getClientIp(req));
+			const ua = getDeviceName(req.get('user-agent') || '');
+			// The old token stays valid until it expires on its own, so requests
+			// already in flight with it don't fail.
+			const { token, expSec } = await createAdminSession(req.admin.username, ipMasked, ua);
+			return res.status(200).json({
+				ok: true,
+				username: req.admin.username,
+				token,
+				expiresAt: new Date(expSec * 1000).toISOString(),
+			});
+		}
+		return res.status(200).json({
+			ok: true,
+			username: req.admin.username,
+			expiresAt: new Date(req.admin.exp * 1000).toISOString(),
+		});
+	} catch (error) {
+		logError('Admin session refresh error', error);
+		return res.status(200).json({
+			ok: true,
+			username: req.admin.username,
+			expiresAt: new Date(req.admin.exp * 1000).toISOString(),
+		});
+	}
 });
 
 /**
@@ -481,6 +515,7 @@ router.get('/session', requireAdmin, (req, res) => {
 router.post('/logout', requireAdmin, async (req, res) => {
 	try {
 		await AdminSession.deleteOne({ jti: req.admin.jti });
+		forgetSession(req.admin.jti);
 		await AdminAudit.create({
 			action: 'logout',
 			username: req.admin.username,
@@ -501,6 +536,7 @@ router.post('/logout', requireAdmin, async (req, res) => {
 router.post('/logout-all', requireAdmin, async (req, res) => {
 	try {
 		await AdminSession.deleteMany({});
+		forgetSession();
 		await AdminAudit.create({
 			action: 'logout_all',
 			username: req.admin.username,
