@@ -295,7 +295,8 @@ function createRateLimitMiddleware(limiter, fallbackLimit = IP_RATE_LIMIT_MAX_RE
 	};
 }
 
-// Dedicated Admin Login Rate Limiter (5 attempts / 15 min + progressive lockout)
+// Admin login: 25 requests per 5 minutes per IP, plus the failed-attempt lockout.
+// A 2FA sign-in uses 2 requests.
 function rateLimitAdminLogin(req, res, next) {
 	try {
 		const ip = getClientIp(req) || "unknown";
@@ -338,9 +339,9 @@ function rateLimitAdminLogin(req, res, next) {
 		}
 
 		// In-memory fallback
-		const fallback = ipBasedRateLimit(`admin_login:${ip}`, 5, 15 * 60 * 1000);
+		const fallback = ipBasedRateLimit(`admin_login:${ip}`, 25, 5 * 60 * 1000);
 		if (!fallback.success) {
-			const retryAfter = Math.max(1, Math.ceil(((fallback.resetAt || Date.now() + 900000) - Date.now()) / 1000));
+			const retryAfter = Math.max(1, Math.ceil(((fallback.resetAt || Date.now() + 300000) - Date.now()) / 1000));
 			res.setHeader("Retry-After", String(retryAfter));
 			return res.status(429).json({
 				error: "Too many login attempts. Please try again later.",

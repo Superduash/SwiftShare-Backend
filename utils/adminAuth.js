@@ -266,7 +266,7 @@ async function requireAdmin(req, res, next) {
 	try {
 		const checkedAt = sessionCache.get(payload.jti);
 		if (!checkedAt || Date.now() - checkedAt > SESSION_CACHE_TTL_MS) {
-			const session = await AdminSession.findOne({ jti: payload.jti }, { _id: 1 }).lean();
+			const session = await AdminSession.findOne({ jti: payload.jti, expiresAt: { $gt: new Date() } }, { _id: 1 }).lean();
 			if (!session) {
 				sessionCache.delete(payload.jti);
 				return res.status(401).json({ error: 'Unauthorized: Session revoked' });

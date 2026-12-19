@@ -293,7 +293,7 @@ router.post('/2fa/setup', requireAdmin, async (req, res) => {
 		// A stolen session alone must not be able to enrol (or swap) the
 		// authenticator, so setup asks for the admin password again.
 		if (!(await isAdminPasswordValid((req.body || {}).password))) {
-			return res.status(401).json({ error: 'Enter the current admin password to set up 2FA.' });
+			return res.status(403).json({ error: 'Enter the current admin password to set up 2FA.' });
 		}
 		const secret = generateSecret(20);
 		const label = req.admin.username || 'Admin';
@@ -392,7 +392,7 @@ router.post('/2fa/disable', requireAdmin, async (req, res) => {
 			: false;
 
 		if (!isPassValid && !isTokenValid) {
-			return res.status(401).json({ error: 'Current admin password or valid 2FA code is required to disable 2FA.' });
+			return res.status(403).json({ error: 'Current admin password or valid 2FA code is required to disable 2FA.' });
 		}
 
 		if (settings) {
@@ -442,7 +442,7 @@ router.post('/2fa/backup-codes/regenerate', requireAdmin, async (req, res) => {
 			: false;
 
 		if (!isPassValid && !isTokenValid) {
-			return res.status(401).json({ error: 'Enter your admin password or current 2FA code to regenerate backup codes.' });
+			return res.status(403).json({ error: 'Enter your admin password or current 2FA code to regenerate backup codes.' });
 		}
 
 		const backupCodes = generateBackupCodes(8);
@@ -484,9 +484,14 @@ router.get('/session', requireAdmin, async (req, res) => {
 		if (remaining < (ttlSec * 2) / 3) {
 			const ipMasked = maskIp(getClientIp(req));
 			const ua = getDeviceName(req.get('user-agent') || '');
-			// The old token stays valid until it expires on its own, so requests
-			// already in flight with it don't fail.
 			const { token, expSec } = await createAdminSession(req.admin.username, ipMasked, ua);
+			// Retire the old token after a 2-minute grace period, so requests
+			// already in flight with it still succeed but it can't live on.
+			await AdminSession.updateOne(
+				{ jti: req.admin.jti },
+				{ $set: { expiresAt: new Date(Date.now() + 2 * 60 * 1000) } },
+			).catch(() => {});
+			forgetSession(req.admin.jti);
 			return res.status(200).json({
 				ok: true,
 				username: req.admin.username,
