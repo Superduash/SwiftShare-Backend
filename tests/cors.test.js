@@ -39,12 +39,12 @@ describe("CORS Edge Cases", () => {
 	describe("corsOrigin", () => {
 		// Mock process.env for these tests
 		const originalEnv = process.env;
-		
+
 		beforeEach(() => {
 			jest.resetModules();
 			process.env = { ...originalEnv };
 		});
-		
+
 		afterAll(() => {
 			process.env = originalEnv;
 		});

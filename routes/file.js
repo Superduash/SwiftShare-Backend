@@ -126,10 +126,10 @@ router.get("/:code", rateLimitCodeLookup, rateLimitMetadata, validateCode, async
 			const isClaimant = transfer.burnAfterDownload && isBurnClaimOwner(transfer, req);
 
 			if (isSender || isClaimant) {
-				const responseStatus = isSender 
+				const responseStatus = isSender
 					? (transfer.cancelledAt ? "CANCELLED" : "DELETED")
 					: "CONSUMED";
-				
+
 				let textPayload = null;
 				if (transfer.files && transfer.files.length === 1 && transfer.files[0].originalName.endsWith('.txt')) {
 					const file = transfer.files[0];

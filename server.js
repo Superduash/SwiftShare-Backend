@@ -46,8 +46,6 @@ const HEALTH_CHECK_TIMEOUT_MS = Number(process.env.HEALTH_CHECK_TIMEOUT_MS) > 0 
 
 let healthCache = { expiresAt: 0, payload: null };
 
-
-
 function normalizeConfiguredOrigin(origin) {
 	const trimmed = String(origin || "").trim();
 	if (!trimmed) return "";
@@ -326,8 +324,6 @@ app.use(sentryRequestHandler || ((req, res, next) => next()));
 
 app.use(createTimingMiddleware());
 
-
-
 app.get("/api/ping", (req, res) => {
 	if (res.headersSent) return;
 	// Always respond immediately.
@@ -377,8 +373,6 @@ app.use("/api/text", textRoutes);
 app.use("/api/admin", adminRoutes);
 app.use("/api/analytics", analyticsRoutes);
 
-
-
 function getMongoStatus() {
 	return mongoose.connection.readyState === 1 ? "connected" : "disconnected";
 }
@@ -396,8 +390,8 @@ async function withTimeout(promise, timeoutMs, fallbackValue) {
 	try {
 		return await Promise.race([
 			promise,
-			new Promise((resolve) => { 
-				timerId = setTimeout(() => resolve(fallbackValue), timeoutMs); 
+			new Promise((resolve) => {
+				timerId = setTimeout(() => resolve(fallbackValue), timeoutMs);
 			}),
 		]);
 	} catch (error) {
@@ -432,7 +426,7 @@ app.get("/api/health", async (req, res) => {
 				const activeTransfersPromise = isMongoReady()
 					? Transfer.countDocuments({ isDeleted: false, expiresAt: { $gt: now } })
 					: Promise.resolve(0);
-				
+
 				const [redisStatus, r2Status, activeTransfers] = await Promise.all([
 					withTimeout(getRedisStatus(), HEALTH_CHECK_TIMEOUT_MS, "disconnected"),
 					withTimeout(getR2Status(), HEALTH_CHECK_TIMEOUT_MS, "disconnected"),
@@ -499,8 +493,6 @@ if (process.env.SENTRY_DSN && process.env.NODE_ENV !== "test" && typeof Sentry.g
 	Sentry.setupExpressErrorHandler(app);
 }
 app.use(errorHandler);
-
-
 
 async function restoreActiveCountdowns() {
 	if (!isMongoReady()) {
@@ -662,9 +654,9 @@ async function gracefulShutdown(signal, onComplete) {
 	isShuttingDown = true;
 	logEvent(`${signal} received, shutting down gracefully`);
 
-	const forceTimer = setTimeout(() => { 
-		logError("Forced exit after shutdown timeout", null); 
-		process.exit(1); 
+	const forceTimer = setTimeout(() => {
+		logError("Forced exit after shutdown timeout", null);
+		process.exit(1);
 	}, 8000);
 	forceTimer.unref();
 
@@ -673,33 +665,33 @@ async function gracefulShutdown(signal, onComplete) {
 		const { getIo } = require("./config/socket");
 		const io = typeof getIo === "function" ? getIo() : null;
 		if (io) {
-			await new Promise((resolve) => { 
-				io.close(() => resolve()); 
+			await new Promise((resolve) => {
+				io.close(() => resolve());
 			});
 		}
-	} catch (socketError) { 
+	} catch (socketError) {
 		logError("Socket cleanup failed during shutdown", socketError);
 	}
 
 	// Close HTTP server
-	await new Promise((resolve) => { 
-		server.close(() => resolve()); 
+	await new Promise((resolve) => {
+		server.close(() => resolve());
 	});
 
 	// Close MongoDB connection
-	try { 
+	try {
 		if (mongoose.connection.readyState !== 0) {
-			await mongoose.connection.close(); 
+			await mongoose.connection.close();
 		}
-	} catch (mongoError) { 
-		logError("MongoDB close during shutdown failed", mongoError); 
+	} catch (mongoError) {
+		logError("MongoDB close during shutdown failed", mongoError);
 	}
 
 	clearTimeout(forceTimer);
 
-	if (typeof onComplete === "function") { 
-		onComplete(); 
-		return; 
+	if (typeof onComplete === "function") {
+		onComplete();
+		return;
 	}
 	process.exit(0);
 }
@@ -708,16 +700,14 @@ if (require.main === module) {
 	startServer();
 }
 
-module.exports = { 
-	app, 
-	server, 
-	corsOrigin, 
+module.exports = {
+	app,
+	server,
+	corsOrigin,
 	isOriginAllowed,
-	originsMatch, 
-	isPlatformDeployOrigin 
+	originsMatch,
+	isPlatformDeployOrigin
 };
-
-
 
 process.on("unhandledRejection", (reason) => {
 	logError("Unhandled promise rejection", reason instanceof Error ? reason : new Error(String(reason)));

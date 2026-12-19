@@ -48,7 +48,7 @@ async function computeStats() {
 				},
 			},
 		]).allowDiskUse(true),
-		Transfer.distinct("senderIp", { 
+		Transfer.distinct("senderIp", {
 			senderIp: { $ne: "" },
 			createdAt: { $gte: new Date(now - 30 * 24 * 60 * 60 * 1000) }
 		}),

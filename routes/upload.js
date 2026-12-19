@@ -367,12 +367,12 @@ function parseStreamingMultipart(req, { code, maxFileCount, maxTotalBytes }) {
 			logError("BUSBOY ERROR", err, `CODE: ${code}`);
 			abortAll(err);
 		});
-		
+
 		req.on("aborted", () => {
 			logError("REQUEST ABORTED BY CLIENT", null, `CODE: ${code}`);
 			abortAll(createAppError(499, ERROR_CODES.SERVER_ERROR, "Client aborted upload"));
 		});
-		
+
 		req.on("error", (err) => {
 			logError("REQUEST ERROR", err, `CODE: ${code}`);
 			abortAll(err);
@@ -809,12 +809,12 @@ router.post("/", rateLimitUpload, sanitizeRequestBody, async (req, res) => {
 		const password = parsePassword(fields.password);
 		const expiryMinutes = parseExpiryMinutes(fields.expiryMinutes);
 		const nearbyVisible = parseBooleanFlag(fields.nearbyVisible, true);
-		
+
 		// Validate only if password protection is enabled (skip unnecessary validation)
 		if (passwordProtected && password && !isValidPassword(password)) {
 			return res.status(400).json(buildErrorResponse(ERROR_CODES.INVALID_REQUEST, "Invalid password format"));
 		}
-		
+
 		// Validate only if expiry is provided (skip unnecessary validation)
 		if (expiryMinutes !== null && !isValidExpiryMinutes(expiryMinutes)) {
 			return res.status(400).json(buildErrorResponse(ERROR_CODES.INVALID_REQUEST, "Invalid expiry time"));

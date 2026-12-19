@@ -19,7 +19,7 @@ function promptPassword(promptText) {
 
     // Mask input in terminal if possible
     process.stdout.write(promptText);
-    
+
     // Fallback standard line reading
     rl.question('', (answer) => {
       rl.close();
@@ -30,7 +30,7 @@ function promptPassword(promptText) {
 
 async function main() {
   console.log('\n🔒 SwiftShare — Admin Password Hasher (bcrypt cost 12)\n');
-  
+
   const password = await promptPassword('Enter new admin password: ');
   if (!password) {
     console.error('Password cannot be empty.');

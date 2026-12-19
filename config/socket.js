@@ -790,7 +790,7 @@ function initSocket(server) {
 					{ $set: { claimantSocketId: socket.id } },
 				);
 
-				// If it wasn't matched, it means either the transfer doesn't exist 
+				// If it wasn't matched, it means either the transfer doesn't exist
 				// or it's claimed by a different token.
 				if (result.matchedCount === 0) {
 					const exists = await Transfer.exists({ code: normalizedCode, isDeleted: false });

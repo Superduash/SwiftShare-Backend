@@ -1,173 +1,87 @@
 <p align="center">
-  <img src="https://capsule-render.vercel.app/api?type=waving&height=240&color=0:111827,50:f97316,100:facc15&text=SwiftShare%20Backend&fontSize=56&fontColor=ffffff&animation=fadeIn&fontAlignY=40&desc=REST%20API%20%C2%B7%20File%20Streaming%20%C2%B7%20Real-Time%20%C2%B7%20Peer%20Discovery&descAlignY=63&descColor=f3f4f6&descSize=18"/>
+  <img src="https://capsule-render.vercel.app/api?type=waving&height=220&color=0:0f172a,45:1e1b4b,75:4c1d95,100:06b6d4&text=SwiftShare%20Backend&fontSize=56&fontColor=ffffff&animation=fadeIn&fontAlignY=40&desc=Uploads%2C%20codes%2C%20expiry%20and%20live%20updates%20for%20SwiftShare&descAlignY=63&descColor=e0e7ff&descSize=18" alt="SwiftShare Backend" />
 </p>
 
 <p align="center">
-  <a href="https://swiftsharegg.vercel.app">
-    <img src="https://img.shields.io/badge/%F0%9F%9A%80%20Live%20App-swiftsharegg.vercel.app-f97316?style=for-the-badge&labelColor=111827"/>
-  </a>
+  <a href="https://swiftsharegg.vercel.app"><img src="https://img.shields.io/badge/Live%20app-swiftsharegg.vercel.app-7c3aed?style=for-the-badge&labelColor=0f172a" alt="Live app" /></a>
   &nbsp;
-  <a href="https://github.com/Superduash/SwiftShare">
-    <img src="https://img.shields.io/badge/%F0%9F%8E%A8%20Frontend%20Repo-SwiftShare-facc15?style=for-the-badge&labelColor=111827"/>
-  </a>
+  <a href="https://github.com/Superduash/SwiftShare"><img src="https://img.shields.io/badge/Frontend-SwiftShare-06b6d4?style=for-the-badge&labelColor=0f172a" alt="Frontend repo" /></a>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.8.2-f97316?style=flat-square"/>
-  <img src="https://img.shields.io/badge/Node.js_22-339933?style=flat-square&logo=node.js&logoColor=white"/>
-  <img src="https://img.shields.io/badge/Express_5-black?style=flat-square&logo=express"/>
-  <img src="https://img.shields.io/badge/MongoDB-47A248?style=flat-square&logo=mongodb&logoColor=white"/>
-  <img src="https://img.shields.io/badge/Cloudflare_R2-F38020?style=flat-square&logo=cloudflare&logoColor=white"/>
-  <img src="https://img.shields.io/badge/Socket.IO-black?style=flat-square&logo=socketdotio"/>
-  <img src="https://img.shields.io/badge/Upstash_Redis-00E599?style=flat-square&logo=redis&logoColor=white"/>
+  <img src="https://img.shields.io/badge/version-0.8.6-7c3aed?style=flat-square" alt="Version 0.8.6" />
+  <img src="https://img.shields.io/badge/Node.js-22-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js 22" />
+  <img src="https://img.shields.io/badge/Express-5-000000?style=flat-square&logo=express&logoColor=white" alt="Express 5" />
+  <img src="https://img.shields.io/badge/MongoDB-Atlas-47A248?style=flat-square&logo=mongodb&logoColor=white" alt="MongoDB" />
+  <img src="https://img.shields.io/badge/Cloudflare-R2-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare R2" />
+  <img src="https://img.shields.io/badge/Socket.IO-4-010101?style=flat-square&logo=socketdotio&logoColor=white" alt="Socket.IO" />
 </p>
 
-The backend provides the REST API, file streaming pipeline, transfer lifecycle management, real-time WebSocket events, local peer discovery (IPv4 + IPv6), rate limiting, and administrative analytics for [SwiftShare](https://swiftsharegg.vercel.app).
+The API behind [SwiftShare](https://swiftsharegg.vercel.app). It takes uploads, hands out 6-digit codes, serves downloads, deletes transfers when they expire, and pushes live updates to the sender. The web app lives in [SwiftShare](https://github.com/Superduash/SwiftShare).
 
 ---
 
-## Contents
+## What it does
 
-- [System overview](#system-overview)
-- [Upload pipeline](#upload-pipeline)
-- [Engineering decisions](#engineering-decisions)
-- [API surface](#api-surface)
-- [Tech stack](#tech-stack)
-- [Project structure](#project-structure)
-- [Running locally](#running-locally)
+- **Uploads.** The browser uploads straight to Cloudflare R2 with presigned URLs (`/api/upload/init` then `/complete`). If that fails, files stream through the API with Busboy, never touching disk. Limits: 10 files, 100 MB in total, 256 KB of text.
+- **Codes.** 6-digit codes from `crypto.randomInt`, checked against active transfers before use. Wrong-code lookups are rate limited per IP.
+- **Expiry.** Each transfer lives 10 minutes, 1 hour or 5 hours. A cleanup job deletes the files from R2 and marks the record deleted. Burn-after-download transfers are claimed atomically, so only one person can open them.
+- **Passwords.** Hashed with bcrypt. 5 wrong guesses lock the transfer for 15 minutes. Downloads use short-lived signed tickets.
+- **Live updates.** Socket.IO rooms tell the sender when someone views or downloads, and power the Nearby list (same Wi-Fi by IPv4 /24, same hotspot by IPv6 /64).
+- **Admin.** Password login (2FA optional) with a 90-day session, anonymous visit stats, transfer list and CSV export.
 
----
+## API
 
-## System overview
-
-```text
-                         Client (browser)
-                                │
-                          multipart upload
-                                │
-                                ▼
-                      Express API + Busboy parser
-                                │
-                 ┌──────────────┼──────────────┐
-                 ▼              ▼              ▼
-          Validation      Streamed to      Socket.IO
-        (MIME sniff,        Cloudflare        room
-       size, filename)         R2          (live progress)
-                 │              │
-                 └──────┬───────┘
-                        ▼
-                 MongoDB (transfer
-                  metadata, TTL)
-                        │
-                        ▼
-              node-cron sweep → expired
-            transfers purged from R2 + DB
-```
-
-Rate limiting (Upstash Redis) and security headers (Helmet) sit in front of all endpoints. Sentry monitors errors and performance.
-
-## Upload pipeline
-
-1. **Streamed, not buffered.** Busboy pipes multipart requests directly into Cloudflare R2 multipart uploads as bytes arrive — files are never written to disk or held fully in memory.
-2. **Mid-stream limit enforcement.** Byte count is tracked live; requests exceeding the limit are aborted and unwound immediately.
-3. **Content verified, not trusted.** Client-reported MIME types are cross-checked against magic bytes — phone file managers frequently mislabel files.
-4. **Filename sanitization and extension blocklist** checked before any key is written to storage, alongside dangerous executable signature detection.
-5. **Metadata lands in MongoDB only after storage succeeds** — code, expiry, and burn flags are written as one consistent record.
-
-## Engineering decisions
-
-- **Dual-Stack Wi-Fi & Hotspot Discovery.** IPv4 `/24` subnet matching for local Wi-Fi; IPv6 `/64` prefix matching for mobile hotspot tethering. The discovery engine clusters peers across both topologies dynamically.
-- **Atomic burn-after-download.** A burned transfer is claimed exactly once — validated, deleted, and responded to in a single atomic operation with a 15-second claimant disconnect grace period.
-- **Per-transfer Socket.IO rooms.** Progress ticks, countdown reconciliation, and download events are pushed only to the transfer participants — not broadcast globally.
-- **Scheduled expiry, not lazy reads.** A cron job sweeps expired transfers from both MongoDB and R2 on a schedule.
-- **Distributed rate limiting.** Upstash Redis keeps limits consistent across server instances with an in-memory fallback.
-- **Ownership tokens.** Senders receive a UUID `ownershipToken` in the upload response. The backend validates it with `crypto.timingSafeEqual` before any destructive action.
-- **Granular admin aggregations.** MongoDB time-series aggregations across 24h, 7d, 30d, 90d, and all-time windows. No client-side polling — manual refresh only.
-
-## API surface
-
-| Method | Endpoint | Purpose |
-|---|---|---|
-| `POST` | `/api/upload` | Stream one or more files into a new transfer |
-| `GET` | `/api/download/:code` | Resolve and stream a transfer archive by code |
-| `GET` | `/api/file/:code/:id` | Stream/preview a single file from a transfer |
-| `GET` | `/api/transfer/:code` | Fetch transfer metadata (expiry, file list, password state) |
-| `POST` | `/api/transfer/:code/extend` | Extend transfer TTL (requires ownership token) |
-| `DELETE` | `/api/transfer/:code` | Cancel / delete a transfer (requires ownership token) |
-| `POST` | `/api/transfer/:code/verify-password` | Verify password and obtain access token |
-| `GET` | `/api/nearby` | Local Wi-Fi & Hotspot peer discovery |
-| `GET` | `/api/stats` | Aggregate, non-identifying usage stats |
-| `POST` | `/api/analytics/pv` | Privacy-first page view logging |
-| `POST` | `/api/admin/login` | Authenticate admin session (JWT) |
-| `GET` | `/api/admin/metrics` | Transfer statistics, conversion rates, storage usage |
-| `GET` | `/api/admin/timeseries` | Time-series aggregations (24h, 7d, 30d, 90d, All) |
-| `GET` | `/api/ping`, `/api/health` | Liveness and readiness checks |
-
-## Tech stack
-
-| Component | Technology |
+| Area | Endpoints |
 |---|---|
-| Runtime | Node.js 22 |
-| Framework | Express 5 |
-| Database | MongoDB Atlas + Mongoose |
-| Object storage | Cloudflare R2 (S3-compatible) |
-| Real-time | Socket.IO |
-| Rate limiting | Upstash Redis |
-| Scheduling | node-cron |
-| Monitoring | Sentry |
-| Security headers | Helmet |
+| Health | `GET /api/ping` (no database, used by Render), `GET /api/health` |
+| Upload | `POST /api/upload/init`, `POST /api/upload/complete`, `POST /api/upload`, `POST /api/upload/clipboard`, `POST /api/text/share` |
+| Open a transfer | `GET /api/file/:code`, `GET /api/file/:code/text` |
+| Download | `GET /api/download/:code`, `GET /api/download/:code/single/:index`, `GET /api/download/:code/preview/:index` |
+| Sender controls | `GET /api/transfer/:code/status`, `GET /api/transfer/:code/activity`, `POST /api/transfer/:code/extend`, `DELETE /api/transfer/:code`, `PATCH /api/transfer/:code/nearby` |
+| Password and burn | `POST /api/transfer/:code/verify-password`, `POST /api/transfer/:code/burn-finalize` |
+| Nearby | `GET /api/nearby` |
+| Analytics | `POST /api/analytics/pv` (anonymous page views) |
+| Admin | `/api/admin/*` (login, session, overview, traffic, transfers, export, 2FA) |
 
-## Project structure
+## Run it locally
 
-```text
-SwiftShare-Backend
-├── config/        # Service, database, and WebSocket configuration
-├── middleware/    # Validation, rate limiting, security headers
-├── models/        # MongoDB schemas (Transfer, AdminSession, PageView)
-├── routes/        # API route handlers (upload, download, nearby, admin)
-├── services/      # R2 storage client, cleanup sweeps, Sentry
-├── utils/         # Sanitization, MIME sniffing, subnet helpers, logger
-├── tests/         # Jest & Supertest automated test suites (30 tests)
-└── server.js      # Main server bootstrap
-```
-
-## Running locally
+You need Node.js 22, a MongoDB database (Atlas free tier works) and a Cloudflare R2 bucket.
 
 ```bash
 git clone https://github.com/Superduash/SwiftShare-Backend.git
 cd SwiftShare-Backend
 npm install
-npm run dev
+cp .env.example .env     # then fill it in
+npm run dev              # http://localhost:3001
 ```
 
-```env
-PORT=3001
-MONGODB_URI=mongodb://localhost:27017/swiftshare
-R2_ACCOUNT_ID=your_r2_account_id
-R2_ACCESS_KEY_ID=your_access_key
-R2_SECRET_ACCESS_KEY=your_secret_key
-R2_BUCKET_NAME=swiftshare
-R2_PUBLIC_URL=https://your-bucket.r2.dev
-FRONTEND_URL=http://localhost:5173
-SHARE_BASE_URL=http://localhost:5173
-ADMIN_USERNAME=admin
-ADMIN_PASSWORD=your_secure_password
-JWT_SECRET=your_jwt_secret
+The variables that matter:
+
+| Variable | What it's for |
+|---|---|
+| `MONGODB_URI` | MongoDB connection string |
+| `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`, `R2_ENDPOINT` | Cloudflare R2 storage |
+| `FRONTEND_URL`, `SHARE_BASE_URL` | Where the web app runs (CORS and share links) |
+| `TOKEN_SECRET` | Signs download tickets |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Rate limits shared across instances (optional, falls back to memory) |
+| `ADMIN_ENABLED`, `ADMIN_USERNAME`, `ADMIN_PASSWORD_HASH`, `ADMIN_JWT_SECRET` | Admin panel. Make the hash with `npm run admin:hash` |
+| `ADMIN_SESSION_TTL_MINUTES` | Admin session length, default 129600 (90 days) |
+
+See `.env.example` for the rest, with comments.
+
+## Tests
+
+```bash
+npm test
 ```
 
----
+Jest covers uploads, share codes, password lockouts and burn claims, the admin API, CORS, security headers and error handling.
 
-<p align="center">
-MIT Licensed · Free to use, modify, and distribute.
-</p>
+## Deploying
 
-<div align="center">
+`render.yaml` sets up a Render web service. Secrets are added in the Render dashboard. Render's free plan sleeps after 15 idle minutes, so the server pings its own `/api/ping` every 10 minutes while it runs. After a deploy, check that `/api/ping` reports the new version before deploying the frontend.
 
-⭐ If you found the project interesting, consider starring the repository.
+## License
 
-Built with ❤️ by Superduash.
-</div>
-
-<p align="center">
-  <img src="https://capsule-render.vercel.app/api?type=waving&height=110&section=footer&color=0:facc15,50:f97316,100:111827"/>
-</p>
+[MIT](LICENSE)

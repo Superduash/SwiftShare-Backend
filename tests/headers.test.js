@@ -4,7 +4,7 @@ const { app } = require("../server");
 describe("Security Headers", () => {
 	it("sets all required security headers", async () => {
 		const res = await request(app).get("/api/ping");
-		
+
 		expect(res.headers["x-content-type-options"]).toBe("nosniff");
 		expect(res.headers["referrer-policy"]).toBe("no-referrer");
 		expect(res.headers["x-frame-options"]).toBe("DENY");
@@ -15,7 +15,7 @@ describe("Security Headers", () => {
 		const res = await request(app)
 			.options("/api/ping")
 			.set("Origin", "https://swiftshare.vercel.app");
-			
+
 		expect(res.headers["access-control-allow-origin"]).toBe("https://swiftshare.vercel.app");
 		expect(res.headers["access-control-expose-headers"]).toContain("Content-Length");
 	});

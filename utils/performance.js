@@ -42,14 +42,14 @@ function getCpuUsage() {
 	const now = Date.now();
 	const currentUsage = process.cpuUsage(lastCpuUsage);
 	const elapsedMs = now - lastCpuCheck;
-	
+
 	// Calculate CPU percentage
 	const userPercent = (currentUsage.user / 1000 / elapsedMs * 100).toFixed(2);
 	const systemPercent = (currentUsage.system / 1000 / elapsedMs * 100).toFixed(2);
-	
+
 	lastCpuUsage = process.cpuUsage();
 	lastCpuCheck = now;
-	
+
 	return {
 		user: userPercent + '%',
 		system: systemPercent + '%',
@@ -61,13 +61,13 @@ function getCpuUsage() {
 function createTimingMiddleware() {
 	return (req, res, next) => {
 		const start = process.hrtime.bigint();
-		
+
 		// Track when response finishes
 		res.on('finish', () => {
 			const end = process.hrtime.bigint();
 			const durationMs = Number(end - start) / 1000000; // Convert to ms
 			recordRequest(res.statusCode, durationMs);
-			
+
 			// Log slow requests (> 1000ms) — don't try to set headers here, response is done
 			if (durationMs > 1000) {
 				logEvent(
@@ -78,7 +78,7 @@ function createTimingMiddleware() {
 				);
 			}
 		});
-		
+
 		next();
 	};
 }
@@ -115,7 +115,7 @@ function recordRequest(statusCode, durationMs) {
 		metrics.requests.error++;
 	}
 	metrics.requests.byStatus[statusCode] = (metrics.requests.byStatus[statusCode] || 0) + 1;
-	
+
 	metrics.timing.min = Math.min(metrics.timing.min, durationMs);
 	metrics.timing.max = Math.max(metrics.timing.max, durationMs);
 	metrics.timing.sum += durationMs;
@@ -136,7 +136,7 @@ function getMetrics() {
 	const avgResponseTime = metrics.timing.count > 0
 		? (metrics.timing.sum / metrics.timing.count).toFixed(2)
 		: 0;
-	
+
 	return {
 		requests: {
 			...metrics.requests,
@@ -212,7 +212,7 @@ function checkMemoryPressure() {
 				`HEAP_USED: ${usage.heapUsed}MB / ${usage.heapTotal}MB (${usage.heapUsedPercent})`,
 			);
 		}
-		
+
 		// Trigger garbage collection if available
 		if (global.gc) {
 			global.gc();

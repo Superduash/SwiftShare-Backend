@@ -41,11 +41,11 @@ async function findTransferByCode(code) {
 // Allow ownership token via query string for streaming routes.
 function isOwnerViaQuery(transfer, req) {
 	if (validateOwnershipToken(transfer, req)) return true; // header/body path still wins first
-	
+
 	const queryToken = String(req.query?.ownershipToken || '').trim();
 	const stored = String(transfer.ownershipToken || '').trim();
 	if (!queryToken || !stored || queryToken.length !== stored.length) return false;
-	
+
 	try {
 		const isOwner = crypto.timingSafeEqual(Buffer.from(queryToken), Buffer.from(stored));
 		return isOwner;
@@ -480,7 +480,7 @@ async function streamSingleFile(res, file, code) {
 		processedBytes += chunk.length;
 		const percent = Math.min(100, Math.round((processedBytes / totalBytes) * 100));
 		const now = Date.now();
-		
+
 		// Calculate real-time speed (bytes per second)
 		let speed = 0;
 		const speedDt = (now - lastSpeedCalcAt) / 1000;
@@ -490,14 +490,14 @@ async function streamSingleFile(res, file, code) {
 			lastSpeedCalcAt = now;
 			lastSpeedCalcBytes = processedBytes;
 		}
-		
+
 		if (
 			percent !== lastEmittedPercent
 			&& (now - lastEmitAt >= DOWNLOAD_PROGRESS_EMIT_INTERVAL_MS || percent === 100)
 		) {
 			lastEmitAt = now;
 			lastEmittedPercent = percent;
-			emitToRoom(code, "download-progress", { 
+			emitToRoom(code, "download-progress", {
 				percent,
 				speed,
 				loaded: processedBytes,
@@ -549,7 +549,7 @@ async function streamZip(res, code, files) {
 			processedBytes += chunkLength;
 			const percent = Math.min(100, Math.round((processedBytes / totalBytes) * 100));
 			const now = Date.now();
-			
+
 			// Calculate real-time speed (bytes per second)
 			let speed = 0;
 			const speedDt = (now - lastSpeedCalcAt) / 1000;
@@ -559,14 +559,14 @@ async function streamZip(res, code, files) {
 				lastSpeedCalcAt = now;
 				lastSpeedCalcBytes = processedBytes;
 			}
-			
+
 			if (
 				percent !== lastEmittedPercent
 				&& (now - lastEmitAt >= DOWNLOAD_PROGRESS_EMIT_INTERVAL_MS || percent === 100)
 			) {
 				lastEmitAt = now;
 				lastEmittedPercent = percent;
-				emitToRoom(code, "download-progress", { 
+				emitToRoom(code, "download-progress", {
 					percent,
 					speed,
 					loaded: processedBytes,
@@ -589,7 +589,7 @@ async function claimBurnDownload(transfer, req) {
 		return { transfer: null, claimedNow: false };
 	}
 
-	if ((transfer.claimantToken && transfer.claimantToken === providedToken) || 
+	if ((transfer.claimantToken && transfer.claimantToken === providedToken) ||
 		(!transfer.claimantToken && transfer.burnClaimOwner === requesterFingerprint)) {
 		const ownedTransfer = await Transfer.findOneAndUpdate(
 			{
@@ -660,10 +660,10 @@ async function finalizeDownload(transfer, {
 	sessionId,
 }) {
 	const { logEvent: log, logError } = require("../utils/logger");
-	
+
 	try {
 		log("FINALIZE_DOWNLOAD_START", `CODE: ${transfer.code}`, `BURN_FLOW: ${isBurnFlow}`, `SESSION: ${sessionId || "none"}`);
-		
+
 		const alreadyCounted = Boolean(sessionId && Array.isArray(transfer.downloadSessions) && transfer.downloadSessions.includes(sessionId));
 		const incUpdate = alreadyCounted ? {} : { downloadCount: 1 };
 		const sessionUpdate = (sessionId && !alreadyCounted) ? { $addToSet: { downloadSessions: sessionId } } : {};

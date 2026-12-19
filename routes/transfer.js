@@ -140,7 +140,7 @@ router.post("/:code/verify-password", rateLimitPassword, validateCode, validateB
 		if (!password) {
 			return res.status(400).json(buildErrorResponse(ERROR_CODES.PASSWORD_REQUIRED));
 		}
-		
+
 		// Validate password format
 		if (!isValidPassword(password)) {
 			return res.status(400).json(buildErrorResponse(ERROR_CODES.INVALID_REQUEST, "Invalid password format"));
@@ -271,7 +271,7 @@ router.post("/:code/extend", validateCode, async (req, res, next) => {
 		// Allow 10, 30, or 60 minute extensions
 		const validMinutes = [10, 30, 60];
 		const extensionMinutes = validMinutes.includes(Number(minutes)) ? Number(minutes) : 10;
-		
+
 		const currentExpiryMs = transfer.expiresAt ? new Date(transfer.expiresAt).getTime() : Date.now();
 		const baseExpiryMs = Number.isFinite(currentExpiryMs)
 			? Math.max(Date.now(), currentExpiryMs)
@@ -300,26 +300,26 @@ router.post("/:code/extend", validateCode, async (req, res, next) => {
 				},
 			},
 		);
-		
+
 		if (extendResult.modifiedCount === 0) {
 			// Lost the race — restore countdown using prior expiry to avoid leaving the
 			// transfer without a timer.
 			scheduleTransferCountdown(code, transfer.expiresAt);
 			return res.status(409).json(buildErrorResponse(ERROR_CODES.SERVER_ERROR, "Transfer can only be extended once"));
 		}
-		
+
 		invalidateTransferCache(code);
 
 		// Schedule new countdown AFTER save
 		scheduleTransferCountdown(code, expiresAt);
-		
+
 		// Verify the save by reading back from DB
 		const updatedTransfer = await Transfer.findOne({ _id: transfer._id }, { expiresAt: 1, extendedOnce: 1 }).lean();
 		const finalExpiresAt = updatedTransfer ? updatedTransfer.expiresAt : expiresAt;
 
-		emitToRoom(code, "transfer-extended", { 
-			code, 
-			expiresAt: finalExpiresAt, 
+		emitToRoom(code, "transfer-extended", {
+			code,
+			expiresAt: finalExpiresAt,
 			extensionMinutes,
 			serverTime: Date.now() // Add server timestamp for sync
 		});

@@ -68,14 +68,14 @@ function redactSensitiveData(data) {
 	}
 
 	const sensitiveKeys = [
-		"password", "token", "apikey", "secret", "authorization", 
+		"password", "token", "apikey", "secret", "authorization",
 		"api_key", "apikey", "hash", "jwt", "salt", "bearer"
 	];
 
 	const redacted = {};
 	for (const key in data) {
 		const lowerKey = key.toLowerCase();
-		
+
 		// Check if key is sensitive
 		if (sensitiveKeys.some(sensitive => lowerKey.includes(sensitive))) {
 			redacted[key] = "[REDACTED]";
@@ -128,7 +128,7 @@ function logError(event, error, ...parts) {
 	const message = hasError
 		? (error.message ? error.message : String(error))
 		: "";
-	
+
 	// Redact sensitive data from parts
 	const redactedParts = parts.map(part => {
 		if (typeof part === "object") {
@@ -136,7 +136,7 @@ function logError(event, error, ...parts) {
 		}
 		return part;
 	});
-	
+
 	const suffixParts = hasError ? [...redactedParts, `ERROR: ${message}`] : redactedParts;
 	writeStderr(withTimestamp(`[✗] ${event}${buildSuffix(suffixParts)}`));
 	// Only log stack traces for non-operational errors in development

@@ -36,14 +36,14 @@ function validateOwnershipToken(transfer, req) {
   const rawProvided = req.headers['x-ownership-token'] || req.body?.ownershipToken || '';
   const provided = (typeof rawProvided === 'string' ? rawProvided : '').trim();
   const stored = String(transfer.ownershipToken || '').trim();
-  
+
   // Every transfer gets a token at creation, and cancel/expiry clear it.
   // An empty stored token therefore means "no owner", never "anyone".
   if (!stored) return false;
-  
+
   // If token is required but not provided, deny
   if (!provided) return false;
-  
+
   if (provided.length !== stored.length) return false;
   try {
     return crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(stored));
@@ -74,17 +74,17 @@ function parseEnvInt(value, defaultValue, min = 0, max = Infinity) {
 
 function normalizeIp(ip) {
 	const raw = String(ip || "").trim();
-	
+
 	// Handle IPv6-mapped IPv4 addresses (::ffff:192.168.1.1 -> 192.168.1.1)
 	if (raw.startsWith("::ffff:")) {
 		return raw.replace("::ffff:", "");
 	}
-	
+
 	// Handle IPv6 localhost (::1 -> 127.0.0.1 for consistency)
 	if (raw === "::1") {
 		return "127.0.0.1";
 	}
-	
+
 	return raw;
 }
 

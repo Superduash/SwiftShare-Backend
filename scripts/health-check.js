@@ -10,7 +10,7 @@ let attempts = 0;
 
 function checkHealth() {
 	attempts++;
-	
+
 	http.get(HEALTH_URL, (res) => {
 		if (res.statusCode === 200) {
 			console.log(`[✓] Backend is ready (${attempts}s)`);

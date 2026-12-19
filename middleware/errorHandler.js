@@ -17,7 +17,7 @@ function errorHandler(err, req, res, next) {
 	// Extract error details with safe fallbacks
 	const status = Number(err?.status) || 500;
 	const errorCode = err?.errorCode || ERROR_CODES.SERVER_ERROR;
-	
+
 	// Don't expose internal error messages in production for 5xx errors
 	const isProduction = String(process.env.NODE_ENV || "").toLowerCase() === "production";
 	const message = status >= 500 && isProduction
@@ -31,12 +31,12 @@ function errorHandler(err, req, res, next) {
 
 	// Build consistent error response
 	const response = buildErrorResponse(errorCode, message);
-	
+
 	// Include request ID for tracing if available
 	if (req.requestId) {
 		response.requestId = req.requestId;
 	}
-	
+
 	// Send error response
 	try {
 		res.status(status).json(response);

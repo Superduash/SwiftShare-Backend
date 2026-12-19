@@ -123,7 +123,7 @@ function sendUploadError(res, code) {
 
 async function validateUpload(req, res, next) {
 	const startTime = performance.now();
-	
+
 	try {
 		const files = req.files;
 
@@ -171,7 +171,7 @@ async function validateUpload(req, res, next) {
 		}
 
 		const duration = performance.now() - startTime;
-		
+
 		// Log warning if validation takes > 50ms for files < 10MB
 		if (duration > 50 && totalSize < 10 * 1024 * 1024) {
 			logWarn("Upload validation slow", `DURATION: ${duration.toFixed(2)}ms`, `SIZE: ${(totalSize / 1024 / 1024).toFixed(2)}MB`);
