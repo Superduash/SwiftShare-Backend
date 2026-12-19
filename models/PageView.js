@@ -5,7 +5,6 @@ const pageViewSchema = new mongoose.Schema(
 		ts: {
 			type: Date,
 			default: Date.now,
-			index: true,
 		},
 		route: {
 			type: String,

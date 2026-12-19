@@ -1,5 +1,4 @@
 const { Server } = require("socket.io");
-const mongoose = require("mongoose");
 const Transfer = require("../models/Transfer");
 const crypto = require("crypto");
 const { getSubnet, normalizeIp, subnetMatchRegex } = require("../utils/helpers");
@@ -11,8 +10,6 @@ let ioInstance;
 const countdownMap = new Map();
 const gracePeriodTimers = new Map();
 let adminSocketCount = 0;
-const isProduction = String(process.env.NODE_ENV || "").toLowerCase() === "production";
-const allowAllOrigins = String(process.env.CORS_ALLOW_ALL_ORIGINS || "").toLowerCase() === "true";
 
 // Only well-formed codes ever reach a room name or a query.
 function normalizeCode(code) {

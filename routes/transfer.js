@@ -1,6 +1,4 @@
 const express = require("express");
-const crypto = require("crypto");
-const bcrypt = require("bcryptjs");
 
 const Transfer = require("../models/Transfer");
 const { schemas, validateBody } = require("../utils/schemas");
@@ -101,18 +99,6 @@ function extractPasswordFromRequest(req) {
 	}
 
 	return value;
-}
-
-function getDefaultSessionExpiryMinutes() {
-	const configuredMinutes = Number(process.env.SESSION_EXPIRY_MINUTES);
-	return Number.isFinite(configuredMinutes) && configuredMinutes > 0
-		? Math.floor(configuredMinutes)
-		: 10;
-}
-
-function inferOriginalSessionMinutes(transfer) {
-	// Always extend by exactly 10 minutes regardless of original expiry time
-	return 10;
 }
 
 router.post("/:code/verify-password", rateLimitPassword, validateCode, validateBody(schemas.verifyPassword), sanitizeRequestBody, async (req, res, next) => {

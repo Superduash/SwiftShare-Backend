@@ -165,21 +165,6 @@ function getMetrics() {
 	};
 }
 
-function resetMetrics() {
-	metrics.requests.total = 0;
-	metrics.requests.success = 0;
-	metrics.requests.error = 0;
-	metrics.requests.byStatus = {};
-	metrics.timing.min = Infinity;
-	metrics.timing.max = 0;
-	metrics.timing.sum = 0;
-	metrics.timing.count = 0;
-	metrics.uploads.total = 0;
-	metrics.uploads.bytes = 0;
-	metrics.downloads.total = 0;
-	metrics.downloads.bytes = 0;
-}
-
 // Memory pressure detection
 // Render free tier has ~512MB RAM but Node heap is capped at 384MB via --max-old-space-size.
 // We only log when truly critical (>92%) and debounce to avoid log spam.
@@ -246,7 +231,6 @@ module.exports = {
 	recordUpload,
 	recordDownload,
 	getMetrics,
-	resetMetrics,
 	isMemoryPressure,
 	checkMemoryPressure,
 	getPerformanceSnapshot,

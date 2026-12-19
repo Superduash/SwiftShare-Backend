@@ -32,7 +32,7 @@ async function computeStats() {
 	const now = new Date();
 
 	// estimatedDocumentCount uses collection metadata (O(1)) instead of a full scan.
-	const [totalTransfers, activeTransfers, totals, uniqueUsers, speedStats] = await Promise.all([
+	const [totalTransfers, activeTransfers, totals, uniqueUsers] = await Promise.all([
 		Transfer.estimatedDocumentCount(),
 		Transfer.countDocuments({
 			isDeleted: false,
@@ -45,35 +45,24 @@ async function computeStats() {
 					totalFiles: { $sum: "$fileCount" },
 					totalBytes: { $sum: "$totalSize" },
 					totalDownloads: { $sum: "$downloadCount" },
-				},
-			},
-		]).allowDiskUse(true),
-		Transfer.distinct("senderIp", {
-			senderIp: { $ne: "" },
-			createdAt: { $gte: new Date(now - 30 * 24 * 60 * 60 * 1000) }
-		}),
-		Transfer.aggregate([
-			{
-				$match: {
-					$or: [
-						{ downloadSpeed: { $gt: 0 } },
-						{ uploadSpeed: { $gt: 0 } },
-					],
-				},
-			},
-			{
-				$project: {
-					effectiveSpeed: {
-						$cond: [
-							{ $gt: ["$downloadSpeed", 0] },
-							"$downloadSpeed",
-							"$uploadSpeed",
-						],
+					// Download speed if known, else upload speed; $avg skips the nulls.
+					averageTransferSpeed: {
+						$avg: {
+							$cond: [
+								{ $gt: ["$downloadSpeed", 0] },
+								"$downloadSpeed",
+								{ $cond: [{ $gt: ["$uploadSpeed", 0] }, "$uploadSpeed", null] },
+							],
+						},
 					},
 				},
 			},
-			{ $group: { _id: null, averageTransferSpeed: { $avg: "$effectiveSpeed" } } },
 		]).allowDiskUse(true),
+		Transfer.aggregate([
+			{ $match: { senderIp: { $ne: "" }, createdAt: { $gte: new Date(now - 30 * 24 * 60 * 60 * 1000) } } },
+			{ $group: { _id: "$senderIp" } },
+			{ $count: "n" },
+		]),
 	]);
 
 	const aggregate = totals[0] || {
@@ -82,7 +71,7 @@ async function computeStats() {
 		totalDownloads: 0,
 	};
 
-	const averageTransferSpeed = Number(speedStats?.[0]?.averageTransferSpeed || 0);
+	const averageTransferSpeed = Number(totals[0]?.averageTransferSpeed || 0);
 
 	return {
 		totalTransfers: Number(totalTransfers || 0),
@@ -90,7 +79,7 @@ async function computeStats() {
 		totalFiles: Number(aggregate.totalFiles || 0),
 		totalDataShared: Number(aggregate.totalBytes || 0),
 		totalDownloads: Number(aggregate.totalDownloads || 0),
-		totalUsers: Number(uniqueUsers.length || 0),
+		totalUsers: Number(uniqueUsers[0]?.n || 0),
 		averageTransferSpeed,
 	};
 }

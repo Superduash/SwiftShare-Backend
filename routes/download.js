@@ -1,7 +1,6 @@
 const express = require("express");
 const { Readable } = require("stream");
 const bcrypt = require("bcryptjs");
-const crypto = require("crypto");
 
 const Transfer = require("../models/Transfer");
 const { getObjectFromR2, getObjectHeadFromR2, deleteFilesFromR2 } = require("../services/fileManager");
@@ -21,6 +20,7 @@ const {
 	isTransferExpired,
 	validateOwnershipToken,
 	contentDisposition,
+	safeEqual,
 } = require("../utils/helpers");
 const { sanitizeString } = require("../middleware/inputValidator");
 const { ERROR_CODES, buildErrorResponse } = require("../utils/constants");
@@ -29,13 +29,14 @@ const { recordDownload } = require("../utils/performance");
 
 const router = express.Router();
 
+// The activity log can hold 200 entries and no download path reads it.
+const WITHOUT_ACTIVITY = { activity: 0 };
+
 // Exported so routes/file.js and routes/transfer.js share one password policy.
 async function findTransferByCode(code) {
-	let transfer = await Transfer.findOne({ code, isDeleted: false }).lean();
-	if (!transfer) {
-		transfer = await Transfer.findOne({ code }).sort({ createdAt: -1 }).lean();
-	}
-	return transfer;
+	const transfer = await Transfer.findOne({ code, isDeleted: false }, WITHOUT_ACTIVITY).lean();
+	if (transfer) return transfer;
+	return Transfer.findOne({ code }, WITHOUT_ACTIVITY).sort({ createdAt: -1 }).lean();
 }
 
 // Allow ownership token via query string for streaming routes.
@@ -44,14 +45,7 @@ function isOwnerViaQuery(transfer, req) {
 
 	const queryToken = String(req.query?.ownershipToken || '').trim();
 	const stored = String(transfer.ownershipToken || '').trim();
-	if (!queryToken || !stored || queryToken.length !== stored.length) return false;
-
-	try {
-		const isOwner = crypto.timingSafeEqual(Buffer.from(queryToken), Buffer.from(stored));
-		return isOwner;
-	} catch {
-		return false;
-	}
+	return safeEqual(queryToken, stored);
 }
 
 function sendUnavailableTransferResponse(req, res, transfer) {
@@ -197,25 +191,6 @@ async function toReadable(body) {
 	}
 
 	throw new Error("Unable to read object stream");
-}
-
-async function toBuffer(body) {
-	if (Buffer.isBuffer(body)) {
-		return body;
-	}
-
-	if (body && typeof body.transformToByteArray === "function") {
-		const bytes = await body.transformToByteArray();
-		return Buffer.from(bytes);
-	}
-
-	const stream = await toReadable(body);
-	const chunks = [];
-	for await (const chunk of stream) {
-		chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-	}
-
-	return Buffer.concat(chunks);
 }
 
 const PREVIEW_EXTENSION_MIME_MAP = {

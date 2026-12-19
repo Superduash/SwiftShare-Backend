@@ -44,9 +44,10 @@ function shouldRecordView(code, fingerprint) {
 }
 
 async function findCurrentTransfer(code) {
-	const active = await Transfer.findOne({ code, isDeleted: false }).lean();
+	// The activity log can hold 200 entries and previews never read it.
+	const active = await Transfer.findOne({ code, isDeleted: false }, { activity: 0 }).lean();
 	if (active) return active;
-	return Transfer.findOne({ code }).sort({ createdAt: -1 }).lean();
+	return Transfer.findOne({ code }, { activity: 0 }).sort({ createdAt: -1 }).lean();
 }
 
 // Who may see a password-protected transfer's names and text: the sender, the

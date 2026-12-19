@@ -12,7 +12,6 @@ const morgan = require("morgan");
 const compression = require("compression");
 const { validateEnvOrExit } = require("./utils/validateEnv");
 const { createTimingMiddleware, getPerformanceSnapshot } = require("./utils/performance");
-const { getCacheStats } = require("./utils/cache");
 
 validateEnvOrExit();
 
@@ -40,7 +39,6 @@ const { version } = require("./package.json");
 const app = express();
 const server = http.createServer(app);
 const isProduction = String(process.env.NODE_ENV || "").toLowerCase() === "production";
-const allowAllOrigins = String(process.env.CORS_ALLOW_ALL_ORIGINS || "").toLowerCase() === "true";
 const HEALTH_CACHE_TTL_MS = Number(process.env.HEALTH_CACHE_TTL_MS) > 0 ? Number(process.env.HEALTH_CACHE_TTL_MS) : 15_000;
 const HEALTH_CHECK_TIMEOUT_MS = Number(process.env.HEALTH_CHECK_TIMEOUT_MS) > 0 ? Number(process.env.HEALTH_CHECK_TIMEOUT_MS) : 4_000;
 
@@ -135,7 +133,6 @@ function getAllowedFrontendOrigins() {
 	);
 }
 
-const allowedFrontendOrigins = getAllowedFrontendOrigins();
 
 // subdomains of hosting platforms are always allowed.
 const ALWAYS_ALLOWED_PLATFORM_SUFFIXES = [
@@ -354,7 +351,6 @@ app.get("/api/metrics", (req, res) => {
 	try {
 		res.status(200).json({
 			performance: getPerformanceSnapshot(),
-			cache: getCacheStats(),
 			timestamp: Date.now(),
 		});
 	} catch (error) {

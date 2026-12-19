@@ -1,6 +1,5 @@
 'use strict';
 
-const mongoose = require('mongoose');
 const Transfer = require('../models/Transfer');
 const PageView = require('../models/PageView');
 const { getSocketConnectedCount } = require('../config/socket');

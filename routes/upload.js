@@ -663,13 +663,19 @@ router.post("/complete", jsonBodyParser, rateLimitUpload, validateBody(schemas.u
 
 	const releaseSession = () => UploadSession.updateOne({ _id: session._id, status: "completing" }, { $set: { status: "pending" } }).catch(() => {});
 
+	// Check every file in storage at once; report problems in file order.
+	const heads = await Promise.all(session.files.map((f) =>
+		r2Client.send(new HeadObjectCommand({ Bucket: r2Bucket, Key: f.key })).then(
+			(head) => ({ head }),
+			(error) => ({ error }),
+		),
+	));
+
 	const verifiedFiles = [];
 	let totalBytes = 0;
-	for (const f of session.files) {
-		let head;
-		try {
-			head = await r2Client.send(new HeadObjectCommand({ Bucket: r2Bucket, Key: f.key }));
-		} catch (headErr) {
+	for (const [i, f] of session.files.entries()) {
+		const { head, error: headErr } = heads[i];
+		if (headErr) {
 			await releaseSession();
 			logError("R2 HeadObject failed on complete", headErr, `KEY: ${f.key}`);
 			return res.status(400).json(buildErrorResponse(ERROR_CODES.INVALID_REQUEST, `File not found in storage: ${f.filename}`));

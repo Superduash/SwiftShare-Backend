@@ -16,6 +16,7 @@ const {
 	getOtpAuthUrl,
 	generateQrCodeDataUri,
 	generateBackupCodes,
+	hashBackupCode,
 } = require('../utils/totp');
 const {
 	isAdminEnabled,
@@ -194,7 +195,7 @@ router.post('/login', rateLimitAdminLogin, async (req, res) => {
 
 		// Check backup recovery codes if TOTP fails
 		if (!isTotpValid && Array.isArray(adminSettings.backupCodes) && adminSettings.backupCodes.length > 0) {
-			const inputHash = crypto.createHash('sha256').update(cleanTotp.toUpperCase().replace(/\s/g, '')).digest('hex');
+			const inputHash = hashBackupCode(cleanTotp);
 			for (let i = 0; i < adminSettings.backupCodes.length; i++) {
 				const bc = adminSettings.backupCodes[i];
 				if (!bc.used && timingSafeStringEqual(bc.codeHash, inputHash)) {
@@ -302,7 +303,7 @@ router.post('/2fa/setup', requireAdmin, async (req, res) => {
 		const backupCodes = generateBackupCodes(8);
 
 		const hashedCodes = backupCodes.map((code) => ({
-			codeHash: crypto.createHash('sha256').update(code.toUpperCase().replace(/\s/g, '')).digest('hex'),
+			codeHash: hashBackupCode(code),
 			used: false,
 		}));
 
@@ -447,7 +448,7 @@ router.post('/2fa/backup-codes/regenerate', requireAdmin, async (req, res) => {
 
 		const backupCodes = generateBackupCodes(8);
 		settings.backupCodes = backupCodes.map((code) => ({
-			codeHash: crypto.createHash('sha256').update(code.toUpperCase().replace(/\s/g, '')).digest('hex'),
+			codeHash: hashBackupCode(code),
 			used: false,
 		}));
 		await settings.save();

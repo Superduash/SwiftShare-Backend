@@ -52,26 +52,6 @@ function validateOwnershipToken(transfer, req) {
   }
 }
 
-/**
- * Safely parse environment variable as positive integer with fallback
- * @param {string} value - Environment variable value
- * @param {number} defaultValue - Fallback value if parsing fails
- * @param {number} [min] - Optional minimum value
- * @param {number} [max] - Optional maximum value
- * @returns {number} Parsed integer or default
- */
-function parseEnvInt(value, defaultValue, min = 0, max = Infinity) {
-	try {
-		const parsed = Number(value);
-		if (!Number.isFinite(parsed) || parsed < min || parsed > max) {
-			return defaultValue;
-		}
-		return Math.floor(parsed);
-	} catch (error) {
-		return defaultValue;
-	}
-}
-
 function normalizeIp(ip) {
 	const raw = String(ip || "").trim();
 
@@ -147,12 +127,6 @@ function subnetMatchRegex(subnet) {
 	if (!value) return null;
 	const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 	return value.endsWith(":") ? `^${escaped}` : `^${escaped}$`;
-}
-
-// Same network key, but compared against a stored IP that may be IPv6 written
-// in compressed form: normalise it first.
-function isSameNetwork(subnet, ip) {
-	return Boolean(subnet) && getSubnet(ip) === subnet;
 }
 
 function getDeviceName(userAgent = "") {
@@ -359,7 +333,6 @@ module.exports = {
 	getClientIp,
 	getSubnet,
 	subnetMatchRegex,
-	isSameNetwork,
 	safeEqual,
 	contentDisposition,
 	getDeviceName,
@@ -375,8 +348,4 @@ module.exports = {
 	isBurnClaimOpen,
 	getTransferStatus,
 	validateOwnershipToken,
-	parseEnvInt,
-	// Backward-compatible aliases used by existing Hour 1-3 code.
-	extractClientIp: getClientIp,
-	parseDeviceName: getDeviceName,
 };

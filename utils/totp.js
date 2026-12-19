@@ -140,6 +140,11 @@ async function generateQrCodeDataUri(otpAuthUrl) {
 	});
 }
 
+// Backup codes are stored hashed; spaces and case don't matter when typed.
+function hashBackupCode(code) {
+	return crypto.createHash('sha256').update(String(code).toUpperCase().replace(/\s/g, '')).digest('hex');
+}
+
 /**
  * Generate 8 random backup recovery codes (format: XXXX-XXXX)
  */
@@ -154,6 +159,7 @@ function generateBackupCodes(count = 8) {
 }
 
 module.exports = {
+	hashBackupCode,
 	matchTOTPStep,
 	base32Encode,
 	base32Decode,
