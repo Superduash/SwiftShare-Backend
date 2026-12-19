@@ -81,8 +81,9 @@ const pageViewSchema = new mongoose.Schema(
 	},
 );
 
-// TTL index: auto-delete pageviews after 400 days
-pageViewSchema.index({ ts: 1 }, { expireAfterSeconds: 400 * 86400, name: "pageview_ttl_400d" });
+// Page views are kept with no end date so the admin panel can show all-time
+// totals. They hold no IP address or name, only the fields above.
+pageViewSchema.index({ ts: 1 });
 
 // Compound indexes for fast admin analytics queries
 pageViewSchema.index({ ts: -1, isBot: 1 }, { name: "pv_ts_isbot" });
