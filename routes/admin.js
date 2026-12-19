@@ -796,7 +796,11 @@ router.get('/system', requireAdmin, async (req, res) => {
 
 router.get('/audit', requireAdmin, async (req, res) => {
 	try {
-		const audits = await AdminAudit.find({}, {
+		// ?action=abuse_report shows only that kind, so reports aren't pushed
+		// out of the last 100 by sign-ins.
+		const action = String(req.query.action || '');
+		const filter = /^[a-z_]{1,40}$/.test(action) ? { action } : {};
+		const audits = await AdminAudit.find(filter, {
 			ts: 1,
 			action: 1,
 			username: 1,
